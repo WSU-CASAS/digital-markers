@@ -23,7 +23,8 @@ measures.
 ### Location
 
 `compute_location_markers` returns participant-level and daily location
-measurements, plus home-location and staypoint tables in `details`.
+measurements, plus home, staypoint, frequented-location, visit, and transition
+tables in `details`.
 
 ### Behavioral routine
 
@@ -389,9 +390,11 @@ trends, and valid/recorded day counts. In summary column names, `mean_` denotes
 the average across days, `std_` the spread, `slope_` the linear trend over time,
 and `ac1_` lag-one autocorrelation when consecutive-day data is available;
 exact calculations vary by marker. Location returns daily and
-participant-level movement summaries, with `details["home_locations"]` and
-`details["staypoints"]` for home and staypoint tables. Routine includes
-`details["intervals"]`, `details["state_balance"]`, `details["regions"]`,
+participant-level movement summaries, with `details["home_locations"]`,
+`details["staypoints"]`, `details["frequented_locations"]`,
+`details["location_visits"]`, and `details["location_transitions"]`. The
+routine result includes `details["intervals"]`, `details["state_balance"]`,
+`details["regions"]`,
 `details["motion_diagnostics"]`, and `details["location_diagnostics"]`.
 Activity daily tables contain observed seconds, unknown-label fraction, state
 fractions and bout summaries, transitions, entropy, and time-of-day fractions

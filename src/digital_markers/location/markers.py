@@ -12,10 +12,16 @@ from digital_markers.location.staypoints import (
     MAX_GPS_AGE_HOURS,
     MAX_HOME_GAP_HOURS,
     MAX_SPEED_MPS,
+    MAX_TRANSITION_GAP_MINUTES,
+    MIN_FREQUENT_DAYS,
+    MIN_FREQUENT_VISITS,
     MIN_STAY_MINUTES,
+    TRANSITION_COLUMNS,
     cluster_staypoints,
     gps_distance,
     infer_bracketed_home_minutes,
+    infer_staypoint_transitions,
+    label_frequented_locations,
     make_minute_locations,
     make_staypoints,
 )
@@ -43,6 +49,9 @@ MARKER_STATS = {
     "num_distinct_locations": ("mean", "std"),
     "observed_home_ratio": ("mean",),
     "assumed_home_time": ("mean",),
+    "num_transitions": ("mean", "std"),
+    "transition_time": ("mean", "std"),
+    "staypoint_time_ratio": ("mean", "std"),
 }
 
 
@@ -215,6 +224,125 @@ def daily_table(
     )
 
 
+def add_transition_daily_markers(
+    daily: pd.DataFrame,
+    visits: pd.DataFrame,
+    transitions: pd.DataFrame,
+) -> pd.DataFrame:
+    """Add covered-transition and staypoint-time summaries to each day."""
+    daily = daily.copy()
+    dates = pd.to_datetime(daily["date"]).dt.date.to_numpy()
+    date_index = {day: index for index, day in enumerate(dates)}
+    row_count = len(daily)
+    stay_seconds = np.zeros(row_count, dtype=float)
+    transition_seconds = np.zeros(row_count, dtype=float)
+    transition_counts = np.zeros(row_count, dtype=int)
+    transition_lengths: list[list[float]] = [[] for _ in range(row_count)]
+    transition_durations: list[list[float]] = [[] for _ in range(row_count)]
+
+    def add_split_seconds(start: object, end: object, bucket: np.ndarray) -> None:
+        start_time, end_time = pd.Timestamp(start), pd.Timestamp(end)
+        while start_time < end_time:
+            next_day = start_time.normalize() + pd.Timedelta(days=1)
+            stop = min(end_time, next_day)
+            index = date_index.get(start_time.date())
+            if index is not None:
+                bucket[index] += (stop - start_time).total_seconds()
+            start_time = stop
+
+    if not visits.empty:
+        for visit in visits.itertuples(index=False):
+            add_split_seconds(visit.start_time, visit.end_time, stay_seconds)
+
+    if not transitions.empty:
+        covered = transitions.loc[transitions["quality"].eq("covered")]
+        for transition in covered.itertuples(index=False):
+            start_time = pd.Timestamp(transition.start_time)
+            end_time = pd.Timestamp(transition.end_time)
+            index = date_index.get(start_time.date())
+            if index is not None:
+                transition_counts[index] += 1
+                transition_lengths[index].append(float(transition.distance_m))
+                transition_durations[index].append(float(transition.duration_seconds))
+            add_split_seconds(start_time, end_time, transition_seconds)
+
+    daily["num_transitions"] = transition_counts
+    daily["transition_time"] = transition_seconds
+    daily["staypoint_time"] = stay_seconds
+    classified_seconds = stay_seconds + transition_seconds
+    daily["staypoint_time_ratio"] = np.divide(
+        stay_seconds,
+        classified_seconds,
+        out=np.full(row_count, np.nan),
+        where=classified_seconds > 0,
+    )
+    daily["transition_length_mean"] = [
+        float(np.mean(values)) if values else np.nan for values in transition_lengths
+    ]
+    daily["transition_length_std"] = [
+        float(np.std(values, ddof=1)) if len(values) > 1 else np.nan
+        for values in transition_lengths
+    ]
+    daily["transition_duration_mean"] = [
+        float(np.mean(values)) if values else np.nan for values in transition_durations
+    ]
+    daily["transition_duration_std"] = [
+        float(np.std(values, ddof=1)) if len(values) > 1 else np.nan
+        for values in transition_durations
+    ]
+    return daily
+
+
+def summarize_transition_events(transitions: pd.DataFrame) -> dict[str, object]:
+    """Summarize covered transitions event-wise, retaining uncertain counts."""
+    covered = (
+        transitions.loc[transitions["quality"].eq("covered")]
+        if not transitions.empty
+        else transitions
+    )
+    summary: dict[str, object] = {
+        "num_transitions_total": len(covered),
+        "num_transitions_uncertain": int(len(transitions) - len(covered)),
+    }
+    for column, label in (
+        ("distance_m", "transition_length"),
+        ("duration_seconds", "transition_duration"),
+    ):
+        values = (
+            covered[column].to_numpy(dtype=float)
+            if len(covered)
+            else np.array([], dtype=float)
+        )
+        values = values[np.isfinite(values)]
+        summary[f"mean_{label}"] = float(np.mean(values)) if len(values) else np.nan
+        summary[f"std_{label}"] = (
+            float(np.std(values, ddof=1)) if len(values) > 1 else np.nan
+        )
+    return summary
+
+
+def frequented_location_entropy(
+    frequented: pd.DataFrame,
+    daily: pd.DataFrame,
+) -> float:
+    """Compute dwell-time entropy over frequented locations and inferred home time."""
+    locations = frequented.loc[frequented["frequented"]].copy()
+    if locations.empty:
+        return np.nan
+    durations = locations["total_duration"].to_numpy(dtype=float).copy()
+    durations[~np.isfinite(durations) | (durations < 0)] = 0.0
+    assumed_home = float(daily["assumed_home_time"].sum())
+    if assumed_home > 0:
+        home_indices = np.flatnonzero(locations["is_home"].to_numpy(dtype=bool))
+        if len(home_indices):
+            durations[home_indices[0]] += assumed_home
+    durations = durations[durations > 0]
+    if not len(durations):
+        return np.nan
+    probabilities = durations / durations.sum()
+    return float(-np.sum(probabilities * np.log(probabilities)))
+
+
 def radius_gyration(states: pd.DataFrame) -> float:
     """Compute time-weighted radius of gyration across known recording minutes."""
     known = states.loc[states["known"], ["latitude", "longitude"]]
@@ -300,22 +428,34 @@ def compute_location_markers(data: ParticipantData) -> MarkerResult:
     minutes = _recorded_minutes(data)
 
     if len(fixes) < 2 or minutes.empty:
+        staypoint_columns = [
+            "location_id",
+            "latitude",
+            "longitude",
+            "num_visits",
+            "total_duration",
+            "mean_visit_duration",
+            "std_visit_duration",
+        ]
+        empty_staypoints = pd.DataFrame(columns=staypoint_columns)
+        empty_visit_rows = pd.DataFrame(
+            columns=["latitude", "longitude", "duration", "start_time", "end_time", "location_id"]
+        )
+        empty_frequented, empty_visits = label_frequented_locations(
+            empty_staypoints,
+            empty_visit_rows,
+            float(home.iloc[0]["Home_Latitude"]),
+            float(home.iloc[0]["Home_Longitude"]),
+        )
         return MarkerResult(
             markers=pd.DataFrame(),
             daily=pd.DataFrame(),
             details={
                 "home_locations": home,
-                "staypoints": pd.DataFrame(
-                    columns=[
-                        "location_id",
-                        "latitude",
-                        "longitude",
-                        "num_visits",
-                        "total_duration",
-                        "mean_visit_duration",
-                        "std_visit_duration",
-                    ]
-                ),
+                "staypoints": empty_staypoints,
+                "frequented_locations": empty_frequented,
+                "location_visits": empty_visits,
+                "location_transitions": pd.DataFrame(columns=TRANSITION_COLUMNS),
             },
             metadata={"participant_id": data.participant_id},
             context=MarkerContext(data),
@@ -330,11 +470,19 @@ def compute_location_markers(data: ParticipantData) -> MarkerResult:
     )
     stays = make_staypoints(states)
     staypoint_summary, stays = cluster_staypoints(stays)
+    frequented_locations, visits = label_frequented_locations(
+        staypoint_summary,
+        stays,
+        float(home.iloc[0]["Home_Latitude"]),
+        float(home.iloc[0]["Home_Longitude"]),
+    )
+    transitions = infer_staypoint_transitions(visits, states)
     inferred_home = infer_bracketed_home_minutes(states)
     daily = daily_table(states, fixes, stays, inferred_home)
     if daily.empty:
         markers = pd.DataFrame()
     else:
+        daily = add_transition_daily_markers(daily, visits, transitions)
         summary = aggregate_daily(daily, data.participant_id)
         summary["radius_gyration"] = radius_gyration(states)
         summary["location_entropy"] = location_entropy(
@@ -343,18 +491,33 @@ def compute_location_markers(data: ParticipantData) -> MarkerResult:
             float(home.iloc[0]["Home_Latitude"]),
             float(home.iloc[0]["Home_Longitude"]),
         )
+        summary.update(summarize_transition_events(transitions))
+        summary["num_frequented_locations"] = int(frequented_locations["frequented"].sum())
+        summary["frequented_location_entropy"] = frequented_location_entropy(
+            frequented_locations,
+            daily,
+        )
         markers = pd.DataFrame([summary])
 
     return MarkerResult(
         markers=markers,
         daily=daily,
-        details={"home_locations": home, "staypoints": staypoint_summary},
+        details={
+            "home_locations": home,
+            "staypoints": staypoint_summary,
+            "frequented_locations": frequented_locations,
+            "location_visits": visits,
+            "location_transitions": transitions,
+        },
         metadata={
             "participant_id": data.participant_id,
             "max_gps_age_hours": MAX_GPS_AGE_HOURS,
             "max_home_gap_hours": MAX_HOME_GAP_HOURS,
             "max_speed_mps": MAX_SPEED_MPS,
             "minimum_stay_minutes": MIN_STAY_MINUTES,
+            "minimum_frequent_visits": MIN_FREQUENT_VISITS,
+            "minimum_frequent_days": MIN_FREQUENT_DAYS,
+            "max_transition_gap_minutes": MAX_TRANSITION_GAP_MINUTES,
         },
         context=MarkerContext(data),
     )
