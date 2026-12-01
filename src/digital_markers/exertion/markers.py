@@ -308,11 +308,6 @@ def compute_exertion_markers(
         raise ValueError("heart_rate.heart_rate must have a numeric dtype before calling exertion")
 
     wear_mask = detect_nonwear(motion, rate=10, window_minutes=1)
-    sorted_motion = motion.sort_values("timestamp", kind="stable")
-    if not sorted_motion.index.equals(motion.index):
-        # Match the reference A-level pipeline's mask alignment when sorting changes row order.
-        sorted_wear = detect_nonwear(sorted_motion, rate=10, window_minutes=1)
-        wear_mask = pd.Series(sorted_wear.to_numpy(), index=motion.index, name="wear")
     motion_wear = (
         pd.DataFrame({"timestamp": motion["timestamp"], "worn": wear_mask.to_numpy()})
         .dropna(subset=["timestamp"])
