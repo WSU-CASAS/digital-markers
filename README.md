@@ -29,8 +29,9 @@ tables in `details`.
 ### Behavioral routine
 
 `compute_routine_markers` computes model-free routine markers from 10 Hz motion
-data using fixed acceleration thresholds. Its details include five-minute
-interval, state-balance, region, and diagnostic tables.
+data using fixed acceleration thresholds. Its `details` include `intervals`,
+`regions`, `location_diagnostics`, `motion_diagnostics`, and `state_balance`
+tables. The state-balance table includes participant rows and pooled `ALL` rows.
 
 ### Activity
 

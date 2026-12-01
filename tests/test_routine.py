@@ -60,7 +60,9 @@ def test_routine_markers_return_reference_tables_and_use_optional_gps():
     assert result.details["location_diagnostics"].loc[0, "region_count"] == 1
     assert result.details["intervals"]["location_seconds"].gt(0).any()
     assert result.details["intervals"]["joint_seconds"].gt(0).any()
-    assert result.details["state_balance"].groupby("modality")["fraction"].sum().eq(1).all()
+    balance = result.details["state_balance"]
+    assert set(balance["id"]) == {"P001", "ALL"}
+    assert balance.groupby(["id", "modality"])["fraction"].sum().eq(1).all()
 
 
 def test_routine_markers_work_without_location_or_gyroscope():

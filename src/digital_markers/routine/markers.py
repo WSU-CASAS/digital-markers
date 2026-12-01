@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 from collections import defaultdict
 from dataclasses import dataclass
@@ -371,6 +372,27 @@ def _gps_fix_minutes(gps: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+class _RunningMedian:
+    def __init__(self) -> None:
+        self._lower: list[float] = []
+        self._upper: list[float] = []
+
+    def add(self, value: float) -> None:
+        if not self._lower or value <= -self._lower[0]:
+            heapq.heappush(self._lower, -value)
+        else:
+            heapq.heappush(self._upper, value)
+        if len(self._lower) > len(self._upper) + 1:
+            heapq.heappush(self._upper, -heapq.heappop(self._lower))
+        elif len(self._upper) > len(self._lower):
+            heapq.heappush(self._lower, -heapq.heappop(self._upper))
+
+    def median(self) -> float:
+        if len(self._lower) == len(self._upper):
+            return (-self._lower[0] + self._upper[0]) / 2
+        return -self._lower[0]
+
+
 def _build_regions(
     fixes: pd.DataFrame, settings: _Settings, participant_id: str
 ) -> tuple[list[dict[str, Any]], pd.DataFrame, dict[str, Any]]:
@@ -394,6 +416,10 @@ def _build_regions(
     start = 0
     while start < len(points):
         stop = start + 1
+        latitude_median = _RunningMedian()
+        longitude_median = _RunningMedian()
+        latitude_median.add(latitude[start])
+        longitude_median.add(longitude[start])
         while (
             stop < len(points)
             and 0 < timestamps[stop] - timestamps[stop - 1] <= settings.gps_gap_minutes * 60
@@ -401,11 +427,13 @@ def _build_regions(
             distance = _haversine(
                 latitude[stop],
                 longitude[stop],
-                np.median(latitude[start:stop]),
-                np.median(longitude[start:stop]),
+                latitude_median.median(),
+                longitude_median.median(),
             )
             if distance > settings.region_radius_m:
                 break
+            latitude_median.add(latitude[stop])
+            longitude_median.add(longitude[stop])
             stop += 1
         duration = (timestamps[stop - 1] - timestamps[start]) / 60 if stop > start else 0
         if stop - start >= 2 and duration >= settings.dwell_minutes:
@@ -425,50 +453,47 @@ def _build_regions(
             )
         start = stop
 
-    groups = [[i] for i in range(len(episodes))]
-
-    def can_merge(left: list[int], right: list[int]) -> bool:
-        for left_index in left:
-            for right_index in right:
-                left_episode = episodes[left_index]
-                right_episode = episodes[right_index]
-                distance = _haversine(
-                    left_episode["lat"],
-                    left_episode["lon"],
-                    right_episode["lat"],
-                    right_episode["lon"],
+    active = {index: [index] for index in range(len(episodes))}
+    neighbors = {index: set() for index in active}
+    queue: list[tuple[float, int, int]] = []
+    episode_latitudes = np.array([episode["lat"] for episode in episodes])
+    episode_longitudes = np.array([episode["lon"] for episode in episodes])
+    for i in active:
+        distances = _haversine(
+            episode_latitudes[i],
+            episode_longitudes[i],
+            episode_latitudes[i + 1 :],
+            episode_longitudes[i + 1 :],
+        )
+        for offset in np.flatnonzero(distances <= settings.region_merge_m):
+            j = i + 1 + int(offset)
+            neighbors[i].add(j)
+            neighbors[j].add(i)
+            distance = float(
+                _haversine(
+                    episode_latitudes[i],
+                    episode_longitudes[i],
+                    episode_latitudes[j],
+                    episode_longitudes[j],
                 )
-                if float(distance) > settings.region_merge_m:
-                    return False
-                if (
-                    left_episode["start"] < right_episode["end"]
-                    and right_episode["start"] < left_episode["end"]
-                ):
-                    return False
-        return True
+            )
+            heapq.heappush(queue, (distance, i, j))
 
-    while True:
-        best: tuple[float, int, int] | None = None
-        for i in range(len(groups)):
-            for j in range(i + 1, len(groups)):
-                if can_merge(groups[i], groups[j]):
-                    left_episode = episodes[groups[i][0]]
-                    right_episode = episodes[groups[j][0]]
-                    distance = float(
-                        _haversine(
-                            left_episode["lat"],
-                            left_episode["lon"],
-                            right_episode["lat"],
-                            right_episode["lon"],
-                        )
-                    )
-                    candidate = (distance, i, j)
-                    if best is None or candidate < best:
-                        best = candidate
-        if best is None:
-            break
-        _, i, j = best
-        groups[i].extend(groups.pop(j))
+    while queue:
+        _, i, j = heapq.heappop(queue)
+        if i not in active or j not in active or j not in neighbors[i]:
+            continue
+        common = neighbors[i] & neighbors[j]
+        for index in neighbors[i] | neighbors[j]:
+            neighbors[index].discard(i)
+            neighbors[index].discard(j)
+        for index in common:
+            neighbors[index].add(i)
+        neighbors[i] = common
+        del neighbors[j]
+        active[i].extend(active.pop(j))
+
+    groups = list(active.values())
 
     regions: list[dict[str, Any]] = []
     assigned: dict[int, int] = {}
@@ -529,29 +554,19 @@ def _build_regions(
         prior_visits[group_index] = previous_visits + 1
         prior_days[group_index] = days | {episode["day"]}
 
-    observed_transit_edges = 0
-    for index in range(1, len(points)):
-        elapsed = timestamps[index] - timestamps[index - 1]
-        if not (0 < elapsed <= settings.transit_max_gap_minutes * 60):
-            continue
-        distance = float(
-            _haversine(
-                latitude[index - 1],
-                longitude[index - 1],
-                latitude[index],
-                longitude[index],
-            )
-        )
-        speed = distance / elapsed
-        if (
-            distance >= settings.transit_min_displacement_m
-            and settings.transit_min_speed_mps <= speed <= settings.transit_max_speed_mps
-        ):
-            observed_transit_edges += 1
-            if region_ids[index] == -1:
-                labels[index] = "transit"
-            if region_ids[index - 1] == -1:
-                labels[index - 1] = "transit"
+    elapsed = np.diff(timestamps)
+    distance = _haversine(latitude[:-1], longitude[:-1], latitude[1:], longitude[1:])
+    speed = np.divide(distance, elapsed, out=np.zeros_like(distance), where=elapsed > 0)
+    edges = np.flatnonzero(
+        (elapsed > 0)
+        & (elapsed <= settings.transit_max_gap_minutes * 60)
+        & (distance >= settings.transit_min_displacement_m)
+        & (speed >= settings.transit_min_speed_mps)
+        & (speed <= settings.transit_max_speed_mps)
+    )
+    observed_transit_edges = len(edges)
+    endpoints = np.unique(np.r_[edges, edges + 1])
+    labels[endpoints[region_ids[endpoints] == -1]] = "transit"
 
     supported = np.flatnonzero(region_ids >= 0)
     unsupported_changes = 0
@@ -605,19 +620,42 @@ def _align_location(minutes: pd.DataFrame, gps: pd.DataFrame, settings: _Setting
 def _five_minute_intervals(
     minutes: pd.DataFrame, settings: _Settings, participant_id: str
 ) -> pd.DataFrame:
+    if minutes.empty:
+        return pd.DataFrame(columns=INTERVAL_COLUMNS)
+
     rows: list[dict[str, Any]] = []
-    for stamp, group in minutes.groupby(minutes.index.floor("5min"), sort=True):
-        valid_motion = group.loc[group["motion"].isin(MOTION_STATES)]
-        motion_seconds = float(valid_motion["seconds"].sum())
-        located = group.loc[group["region_id"] > 0]
-        location_seconds = float(located["seconds"].sum())
-        paired = group.loc[group["motion"].isin(MOTION_STATES) & (group["region_id"] > 0)]
-        joint_seconds = float(paired["seconds"].sum())
+    bins = minutes.index.floor("5min")
+    valid_motion = minutes["motion"].isin(MOTION_STATES)
+    located = minutes["region_id"] > 0
+
+    def aggregate(mask: pd.Series, fields: list[str]) -> defaultdict[Any, dict[Any, float]]:
+        selected = minutes.loc[mask, [*fields, "seconds"]].copy()
+        selected["_bin"] = bins[mask.to_numpy()]
+        totals: defaultdict[Any, dict[Any, float]] = defaultdict(dict)
+        grouped = selected.groupby(["_bin", *fields], sort=True)["seconds"].sum()
+        for key, value in grouped.items():
+            totals[key[0]][key[1] if len(fields) == 1 else key[1:]] = float(value)
+        return totals
+
+    motion_totals = aggregate(valid_motion, ["motion"])
+    location_totals = aggregate(located, ["region_id"])
+    joint_totals = aggregate(valid_motion & located, ["motion", "region_id"])
+    sustained_mask = valid_motion & minutes["persistence"].eq("sustained")
+    sustained_by_bin = minutes.loc[sustained_mask, "seconds"].groupby(bins[sustained_mask]).sum()
+    observed_by_bin = minutes["valid_motion"].groupby(bins).sum()
+
+    for stamp, observed_minutes in observed_by_bin.items():
+        motion_histogram = motion_totals[stamp]
+        location_histogram = location_totals[stamp]
+        joint_histogram = joint_totals[stamp]
+        motion_seconds = float(sum(motion_histogram.values()))
+        location_seconds = float(sum(location_histogram.values()))
+        joint_seconds = float(sum(joint_histogram.values()))
 
         motion_distribution = dict.fromkeys(MOTION_STATES, 0.0)
         if motion_seconds >= settings.min_5min_seconds:
             motion_distribution.update(
-                valid_motion.groupby("motion")["seconds"].sum().div(motion_seconds).to_dict()
+                {state: value / motion_seconds for state, value in motion_histogram.items()}
             )
         else:
             motion_seconds = 0.0
@@ -625,8 +663,8 @@ def _five_minute_intervals(
         location_distribution: dict[int, float] = {}
         if location_seconds >= settings.min_5min_location_seconds:
             location_distribution = {
-                int(region_id): float(seconds / location_seconds)
-                for region_id, seconds in located.groupby("region_id")["seconds"].sum().items()
+                int(region_id): value / location_seconds
+                for region_id, value in location_histogram.items()
             }
         else:
             location_seconds = 0.0
@@ -638,20 +676,14 @@ def _five_minute_intervals(
             and joint_seconds >= min(settings.min_5min_seconds, settings.min_5min_location_seconds)
         ):
             joint_distribution = {
-                f"{state}:{int(region_id)}": float(seconds / joint_seconds)
-                for (state, region_id), seconds in paired.groupby(["motion", "region_id"])[
-                    "seconds"
-                ]
-                .sum()
-                .items()
+                f"{state}:{int(region_id)}": value / joint_seconds
+                for (state, region_id), value in joint_histogram.items()
             }
         else:
             joint_seconds = 0.0
 
-        sustained_seconds = valid_motion.loc[
-            valid_motion["persistence"] == "sustained", "seconds"
-        ].sum()
-        sustained_fraction = float(sustained_seconds / motion_seconds) if motion_seconds else np.nan
+        sustained_seconds = float(sustained_by_bin.get(stamp, 0.0))
+        sustained_fraction = sustained_seconds / motion_seconds if motion_seconds else np.nan
         rows.append(
             {
                 "id": participant_id,
@@ -677,7 +709,7 @@ def _five_minute_intervals(
                 "motion_seconds": motion_seconds,
                 "location_seconds": location_seconds,
                 "joint_seconds": joint_seconds,
-                "observed_minutes": int(group["valid_motion"].sum()),
+                "observed_minutes": int(observed_minutes),
                 "motion_distribution": (
                     json.dumps(motion_distribution) if motion_seconds else "{}"
                 ),
@@ -713,9 +745,9 @@ def _sequence_similarity(
     steps = np.zeros((len(hours) + 1, len(hours) + 1), dtype=np.int32)
     cost[0, 0] = 0
     for i in range(1, len(hours) + 1):
-        for j in range(1, len(hours) + 1):
-            if abs(int(hours[i - 1]) - int(hours[j - 1])) > max_shift:
-                continue
+        start = np.searchsorted(hours, hours[i - 1] - max_shift, side="left") + 1
+        stop = np.searchsorted(hours, hours[i - 1] + max_shift, side="right") + 1
+        for j in range(start, stop):
             candidates = (
                 (cost[i - 1, j - 1], steps[i - 1, j - 1]),
                 (cost[i - 1, j], steps[i - 1, j]),
@@ -1048,6 +1080,12 @@ def compute_routine_markers(data: ParticipantData) -> MarkerResult:
     summary, balance = _summarize(intervals, settings, data.participant_id, len(regions))
     markers = pd.DataFrame([summary]) if summary else pd.DataFrame()
     state_balance = pd.DataFrame(balance, columns=BALANCE_COLUMNS)
+    if not state_balance.empty:
+        pooled = state_balance.groupby(["modality", "state"], as_index=False)["seconds"].sum()
+        pooled["id"] = "ALL"
+        pooled["valid_seconds"] = pooled.groupby("modality")["seconds"].transform("sum")
+        pooled["fraction"] = pooled["seconds"] / pooled["valid_seconds"].replace(0, np.nan)
+        state_balance = pd.concat([state_balance, pooled[state_balance.columns]], ignore_index=True)
     region_table = pd.DataFrame(regions, columns=REGION_COLUMNS)
     context = MarkerContext(
         data=data,
