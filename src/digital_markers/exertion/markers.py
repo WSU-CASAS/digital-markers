@@ -29,15 +29,23 @@ REQUIREMENTS = MarkerRequirements(
 WINDOW_SECONDS = 30
 HR_WEIGHT = 0.3
 MOTION_WEIGHT = 0.7
+ACC_WEIGHT = 0.95
 MIN_HR = 35
 MAX_HR = 220
 MOTION_ROBUST_Z_MAX = 6.0
 HR_ROBUST_Z_MAX = 4.0
 MIN_MOTION_SAMPLES_PER_WINDOW = 5
 MIN_HR_SAMPLES_PER_WINDOW = 1
-MIN_HR_VALUES_FOR_MARKERS = 21
+MIN_HR_VALUES_FOR_MARKERS = 20
 MOTION_SMOOTH_SECONDS = 5
 HR_SMOOTH_SECONDS = 15
+ACC_REF_P99 = 0.52268435
+ROT_REF_P99 = 2.5661908
+P99_TARGET = 0.99
+MOTION_TAIL_K = 1.0
+HR_NORMALIZATION_K = -np.log(1.0 - P99_TARGET)
+HR_HIGH_MULTIPLIER = 3.0
+HR_BIN_WIDTH = 0.1
 
 MOTION_COLUMNS = (
     "acceleration_x",
@@ -52,38 +60,25 @@ HEART_RATE_REQUIRED_COLUMNS = ("timestamp", "heart_rate")
 
 DAILY_FIELDS = (
     "daily_motion_exertion",
+    "daily_hr_motion_personal_exertion",
     "daily_hr_motion_exertion",
     "daily_peak_hr",
-    "motion_exertion_per_hour",
-    "hr_motion_exertion_per_hour",
-    "hr_motion_corr",
-    "hr_motion_gain",
-    "hr_residual_mean",
+    "resting_hr_bpm",
+    "motion_exertion_hours",
+    "hr_motion_personal_exertion_hours",
+    "hr_motion_exertion_hours",
     "motion_wear_time",
+    "hr_motion_personal_wear_time",
     "hr_motion_wear_time",
-)
-HR_FIELDS = (
-    "daily_hr_motion_exertion",
-    "daily_peak_hr",
-    "hr_motion_exertion_per_hour",
     "hr_motion_corr",
     "hr_motion_gain",
     "hr_residual_mean",
-    "hr_motion_wear_time",
-)
-HR_EXERTION_FIELDS = (
-    "daily_hr_motion_exertion",
-    "hr_motion_exertion_per_hour",
-    "hr_motion_corr",
-    "hr_motion_gain",
-    "hr_residual_mean",
-    "hr_motion_wear_time",
 )
 EXCLUDED_AGGREGATE_FIELDS = {
-    "motion_exertion_per_hour",
-    "hr_motion_exertion_per_hour",
     "motion_wear_time",
+    "hr_motion_personal_wear_time",
     "hr_motion_wear_time",
+    "resting_hr_bpm",
 }
 
 
@@ -143,9 +138,11 @@ def _smooth_signals(
         return motion, heart_rate
 
     smoothed_motion = motion.copy().set_index("timestamp")
-    smoothed_motion["motion_energy"] = smoothed_motion["motion_energy"].rolling(
-        f"{motion_smooth_seconds}s", min_periods=1
-    ).median()
+    for column in ("motion_energy", "acc_magnitude", "rot_magnitude"):
+        if column in smoothed_motion:
+            smoothed_motion[column] = smoothed_motion[column].rolling(
+                f"{motion_smooth_seconds}s", min_periods=1
+            ).median()
     smoothed_motion = smoothed_motion.reset_index()
 
     if heart_rate is None:
@@ -204,39 +201,57 @@ def exertion_raw(
 
 def _summarize_daily_values(values: pd.Series, dates: pd.Series) -> dict[str, float]:
     numbers = values.to_numpy(dtype=float, na_value=np.nan)
-    valid = np.isfinite(numbers)
-    clean = numbers[valid]
-    if not len(clean):
-        return {"mean": np.nan, "std": np.nan, "ac1": np.nan, "slope": np.nan}
-
-    dated_values = pd.Series(
-        numbers,
-        index=pd.DatetimeIndex(pd.to_datetime(dates)).normalize(),
-    )
-    dated_values = dated_values[np.isfinite(dated_values.to_numpy())]
-    dated_values = dated_values.groupby(level=0).mean().sort_index()
-    ac1 = np.nan
-    if len(dated_values) >= 3:
-        dated_numbers = dated_values.to_numpy()
-        centered = dated_numbers - dated_numbers.mean()
-        denominator = np.sum(centered**2)
-        consecutive = np.diff(dated_values.index.to_numpy()) == np.timedelta64(1, "D")
-        consecutive_count = int(consecutive.sum())
-        if denominator > 0 and consecutive_count >= 2:
-            numerator = np.sum((centered[:-1] * centered[1:])[consecutive])
-            ac1 = float((numerator / consecutive_count) / (denominator / len(dated_numbers)))
-
-    slope = (
-        float(np.polyfit(np.arange(len(numbers))[valid], clean, 1)[0])
-        if len(clean) >= 2
-        else 0.0
-    )
-    return {
-        "mean": float(clean.mean()),
-        "std": float(np.std(clean, ddof=0)),
-        "ac1": ac1,
-        "slope": slope,
+    day_numbers = pd.to_datetime(dates).to_numpy(dtype="datetime64[D]")
+    valid = np.isfinite(numbers) & ~np.isnat(day_numbers)
+    numbers, day_numbers = numbers[valid], day_numbers[valid]
+    result = {
+        "mean": float(numbers.mean()) if len(numbers) else np.nan,
+        "std": float(numbers.std(ddof=1)) if len(numbers) > 1 else np.nan,
+        "ac1": np.nan,
+        "slope": np.nan,
     }
+    if len(numbers) < 2:
+        return result
+
+    order = np.argsort(day_numbers)
+    numbers, day_numbers = numbers[order], day_numbers[order]
+    elapsed_days = (day_numbers - day_numbers[0]).astype("timedelta64[D]").astype(float)
+    if len(np.unique(elapsed_days)) > 1:
+        result["slope"] = float(np.polyfit(elapsed_days, numbers, 1)[0])
+
+    adjacent = np.flatnonzero(np.diff(elapsed_days) == 1)
+    if (
+        len(adjacent) >= 3
+        and np.std(numbers[adjacent]) > 0
+        and np.std(numbers[adjacent + 1]) > 0
+    ):
+        result["ac1"] = float(
+            np.corrcoef(numbers[adjacent], numbers[adjacent + 1])[0, 1]
+        )
+    return result
+
+
+def _resting_hr_from_histogram(
+    values: pd.Series,
+    *,
+    min_hr: float,
+    max_hr: float,
+    min_values: int,
+) -> float:
+    if len(values) < min_values:
+        return np.nan
+    bins = np.arange(min_hr, max_hr + HR_BIN_WIDTH * 1.5, HR_BIN_WIDTH)
+    histogram, edges = np.histogram(values.to_numpy(dtype=float), bins=bins)
+    bin_index = int(np.searchsorted(np.cumsum(histogram), 0.05 * histogram.sum(), side="left"))
+    return float(edges[min(bin_index, len(edges) - 2)] + HR_BIN_WIDTH / 2)
+
+
+def _piecewise_p99_normalize(values: pd.Series, reference: float) -> pd.Series:
+    ratio = values.clip(lower=0) / reference
+    tail = P99_TARGET + (1.0 - P99_TARGET) * (
+        1.0 - np.exp(-MOTION_TAIL_K * (ratio - 1.0))
+    )
+    return pd.Series(np.where(ratio <= 1.0, P99_TARGET * ratio, tail), index=values.index)
 
 
 def compute_exertion_markers(
@@ -246,6 +261,7 @@ def compute_exertion_markers(
     window_seconds: int = WINDOW_SECONDS,
     hr_weight: float = HR_WEIGHT,
     motion_weight: float = MOTION_WEIGHT,
+    acc_weight: float = ACC_WEIGHT,
     min_hr: float = MIN_HR,
     max_hr: float = MAX_HR,
     motion_robust_z_max: float = MOTION_ROBUST_Z_MAX,
@@ -258,9 +274,14 @@ def compute_exertion_markers(
     motion_smooth_seconds: int = MOTION_SMOOTH_SECONDS,
     hr_smooth_seconds: int = HR_SMOOTH_SECONDS,
 ) -> MarkerResult:
-    """Compute exertion dataframes from a participant's motion and heart-rate frames."""
+    """Compute normalized motion and heart-rate exertion markers."""
     if data.motion is None or data.motion.empty:
         raise ValueError("Missing required data for exertion: motion")
+    for name, weight in (("hr_weight", hr_weight), ("motion_weight", motion_weight), ("acc_weight", acc_weight)):
+        if not np.isfinite(weight) or not 0 <= weight <= 1:
+            raise ValueError(f"{name} must be between 0 and 1")
+    if min_hr >= max_hr:
+        raise ValueError("min_hr must be less than max_hr")
 
     motion = data.motion.copy()
     heart_rate = (
@@ -287,6 +308,11 @@ def compute_exertion_markers(
         raise ValueError("heart_rate.heart_rate must have a numeric dtype before calling exertion")
 
     wear_mask = detect_nonwear(motion, rate=10, window_minutes=1)
+    sorted_motion = motion.sort_values("timestamp", kind="stable")
+    if not sorted_motion.index.equals(motion.index):
+        # Match the reference A-level pipeline's mask alignment when sorting changes row order.
+        sorted_wear = detect_nonwear(sorted_motion, rate=10, window_minutes=1)
+        wear_mask = pd.Series(sorted_wear.to_numpy(), index=motion.index, name="wear")
     motion_wear = (
         pd.DataFrame({"timestamp": motion["timestamp"], "worn": wear_mask.to_numpy()})
         .dropna(subset=["timestamp"])
@@ -295,11 +321,24 @@ def compute_exertion_markers(
     )
     motion = motion.loc[wear_mask.to_numpy(), MOTION_REQUIRED_COLUMNS].copy()
     motion = motion.dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-    motion["motion_energy"] = compute_motion_energy(motion)
+    motion["acc_magnitude"] = np.sqrt(
+        motion[["acceleration_x", "acceleration_y", "acceleration_z"]]
+        .pow(2)
+        .sum(axis=1, min_count=3)
+    )
+    motion["rot_magnitude"] = np.sqrt(
+        motion[["rotation_rate_x", "rotation_rate_y", "rotation_rate_z"]]
+        .pow(2)
+        .sum(axis=1, min_count=3)
+    )
 
     if filter_signals:
-        motion_z = robust_zscore(motion["motion_energy"])
-        motion.loc[motion_z.abs() > motion_robust_z_max, "motion_energy"] = np.nan
+        for column, z_max in (
+            ("acc_magnitude", motion_robust_z_max),
+            ("rot_magnitude", motion_robust_z_max),
+        ):
+            outliers = robust_zscore(motion[column]).abs() > z_max
+            motion.loc[outliers, column] = np.nan
 
     if heart_rate is not None:
         heart_rate = heart_rate.loc[:, HEART_RATE_REQUIRED_COLUMNS].copy()
@@ -319,27 +358,22 @@ def compute_exertion_markers(
             )
             heart_rate = heart_rate.loc[heart_rate["worn"]].drop(columns="worn")
         heart_rate["heart_rate"] = pd.to_numeric(heart_rate["heart_rate"], errors="coerce")
+        heart_rate.loc[
+            ~heart_rate["heart_rate"].between(min_hr, max_hr), "heart_rate"
+        ] = np.nan
         if filter_signals:
-            heart_rate = clean_heart_rate(
-                heart_rate,
-                min_hr=min_hr,
-                max_hr=max_hr,
-                robust_z_max=hr_robust_z_max,
-            )
+            hr_outliers = robust_zscore(heart_rate["heart_rate"]).abs() > hr_robust_z_max
+            heart_rate.loc[hr_outliers, "heart_rate"] = np.nan
         valid_hr = heart_rate["heart_rate"].dropna()
     else:
         valid_hr = pd.Series(dtype=float)
 
-    has_sufficient_hr = len(valid_hr) >= min_hr_values_for_markers
-    if has_sufficient_hr:
-        hr_mean = float(valid_hr.mean())
-        hr_std = float(valid_hr.std(ddof=1))
-    else:
-        hr_mean = hr_std = None
-
-    has_hr_stream = heart_rate is not None
-    if heart_rate is not None:
-        heart_rate["heart_rate_peak"] = heart_rate["heart_rate"]
+    resting_hr = _resting_hr_from_histogram(
+        valid_hr,
+        min_hr=min_hr,
+        max_hr=max_hr,
+        min_values=min_hr_values_for_markers,
+    )
 
     smoothing = filter_signals if use_short_smoothing is None else use_short_smoothing
     motion, heart_rate = _smooth_signals(
@@ -350,145 +384,145 @@ def compute_exertion_markers(
         hr_smooth_seconds=hr_smooth_seconds,
     )
 
-    motion_signals = motion[["timestamp", "motion_energy"]]
-    if heart_rate is None:
-        merged = motion_signals.copy()
-        merged["heart_rate"] = np.nan
-        merged["heart_rate_peak"] = np.nan
-    else:
-        merged = pd.concat(
-            [
-                motion_signals,
-                heart_rate[["timestamp", "heart_rate", "heart_rate_peak"]],
-            ],
-            ignore_index=True,
+    frequency = time_window or f"{window_seconds}s"
+    motion_windows = (
+        motion.set_index("timestamp")
+        .resample(frequency)
+        .agg(
+            acc_raw=("acc_magnitude", "mean"),
+            acc_n=("acc_magnitude", "count"),
+            rot_raw=("rot_magnitude", "mean"),
+            rot_n=("rot_magnitude", "count"),
         )
-    merged = merged.sort_values("timestamp").reset_index(drop=True)
+    )
+    motion_windows.loc[
+        motion_windows["acc_n"] < min_motion_samples_per_window, "acc_raw"
+    ] = np.nan
+    motion_windows.loc[
+        motion_windows["rot_n"] < min_motion_samples_per_window, "rot_raw"
+    ] = np.nan
+    incomplete_motion = motion_windows["acc_raw"].isna() | motion_windows["rot_raw"].isna()
+    motion_windows.loc[incomplete_motion, ["acc_raw", "rot_raw"]] = np.nan
+
+    if heart_rate is None:
+        hr_windows = pd.DataFrame(
+            columns=["hr_raw", "hr_n"],
+            index=pd.DatetimeIndex([], name="timestamp"),
+            dtype=float,
+        )
+    else:
+        hr_windows = (
+            heart_rate.set_index("timestamp")
+            .resample(frequency)
+            .agg(hr_raw=("heart_rate", "mean"), hr_n=("heart_rate", "count"))
+        )
+        hr_windows.loc[hr_windows["hr_n"] < min_hr_samples_per_window, "hr_raw"] = np.nan
+
+    windowed = motion_windows.join(hr_windows, how="outer").sort_index()
+    windowed = windowed.loc[windowed["acc_raw"].notna() | windowed["hr_raw"].notna()].copy()
+    windowed["acc_norm"] = _piecewise_p99_normalize(windowed["acc_raw"], ACC_REF_P99)
+    windowed["rot_norm"] = _piecewise_p99_normalize(windowed["rot_raw"], ROT_REF_P99)
+    windowed["motion"] = (
+        acc_weight * windowed["acc_norm"] + (1.0 - acc_weight) * windowed["rot_norm"]
+    )
+
+    valid_resting_hr = np.isfinite(resting_hr) and resting_hr > 0
+    if valid_resting_hr:
+        personal_ratio = (
+            (windowed["hr_raw"] - resting_hr)
+            / ((HR_HIGH_MULTIPLIER - 1.0) * resting_hr)
+        ).clip(lower=0)
+        windowed["hr_personal"] = 1.0 - np.exp(-HR_NORMALIZATION_K * personal_ratio)
+        windowed.loc[windowed["hr_raw"].isna(), "hr_personal"] = np.nan
+    else:
+        windowed["hr_personal"] = np.nan
+
+    absolute_ratio = ((windowed["hr_raw"] - min_hr) / (max_hr - min_hr)).clip(lower=0)
+    windowed["hr_nonpersonal"] = 1.0 - np.exp(-HR_NORMALIZATION_K * absolute_ratio)
+    windowed.loc[windowed["hr_raw"].isna(), "hr_nonpersonal"] = np.nan
+    has_motion = windowed["motion"].notna()
+    has_personal_hr = windowed["hr_personal"].notna()
+    has_absolute_hr = windowed["hr_nonpersonal"].notna()
+    windowed["motion_hr_personal"] = np.where(
+        has_motion & has_personal_hr,
+        motion_weight * windowed["motion"] + hr_weight * windowed["hr_personal"],
+        np.nan,
+    )
+    windowed["motion_hr"] = np.where(
+        has_motion & has_absolute_hr,
+        motion_weight * windowed["motion"] + hr_weight * windowed["hr_nonpersonal"],
+        np.nan,
+    )
+    windowed["exertion"] = windowed["motion_hr_personal"].where(
+        windowed["motion_hr_personal"].notna(), windowed["motion"]
+    )
+    windowed["date"] = windowed.index.normalize()
+    for column in ("motion", "motion_hr_personal", "motion_hr"):
+        windowed[column] = windowed[column].where(np.isfinite(windowed[column]))
 
     rows = []
-    windowed_rows = []
-    windowed_index = []
-    if not merged.empty:
-        for timestamp, group in merged.set_index("timestamp").groupby(
-            pd.Grouper(freq=time_window or f"{window_seconds}s")
-        ):
-            motion_exertion, hr_motion_exertion, hr_component, motion_component = exertion_raw(
-                group,
-                hr_mean=hr_mean,
-                hr_std=hr_std,
-                min_motion_samples_per_window=min_motion_samples_per_window,
-                min_hr_samples_per_window=min_hr_samples_per_window,
-                hr_weight=hr_weight,
-                motion_weight=motion_weight,
-            )
-            if np.isfinite(hr_motion_exertion):
-                exertion = hr_motion_exertion
-            elif np.isfinite(motion_exertion):
-                exertion = motion_exertion
-            else:
-                exertion = np.nan
-            windowed_rows.append(
-                {
-                    "motion_exertion": motion_exertion,
-                    "hr_motion_exertion": hr_motion_exertion,
-                    "hr_component": hr_component,
-                    "motion_component": motion_component,
-                    "heart_rate_peak": group["heart_rate_peak"].max(),
-                    "exertion": exertion,
-                }
-            )
-            windowed_index.append(timestamp)
-
-    windowed = pd.DataFrame(
-        windowed_rows,
-        index=pd.DatetimeIndex(windowed_index, name="timestamp"),
-        columns=(
-            "motion_exertion",
-            "hr_motion_exertion",
-            "hr_component",
-            "motion_component",
-            "heart_rate_peak",
-            "exertion",
-        ),
-    )
-    if not has_sufficient_hr:
-        for column in ("hr_motion_exertion", "hr_component"):
-            windowed[column] = pd.Series([None] * len(windowed), index=windowed.index, dtype=object)
-    if not has_hr_stream:
-        windowed["heart_rate_peak"] = pd.Series(
-            [None] * len(windowed), index=windowed.index, dtype=object
-        )
-
-    for date, day in windowed.groupby(windowed.index.normalize()):
-        motion_values = day["motion_exertion"].dropna()
+    for date, day in windowed.groupby("date"):
+        motion_values = day["motion"].dropna()
         if motion_values.empty:
             continue
-        hr_values = day["hr_motion_exertion"].dropna() if has_sufficient_hr else pd.Series(dtype=float)
-        paired = day.loc[
-            day["hr_motion_exertion"].notna(),
-            ["hr_component", "motion_component"],
-        ]
-
-        hr_motion_corr = hr_motion_gain = hr_residual_mean = np.nan
-        if len(paired) >= 3:
-            hr_array = paired["hr_component"].to_numpy(dtype=float)
-            motion_array = paired["motion_component"].to_numpy(dtype=float)
-            hr_motion_corr = float(np.corrcoef(hr_array, motion_array)[0, 1])
-            slope, intercept = np.polyfit(motion_array, hr_array, 1)
-            hr_motion_gain = float(slope)
-            residuals = hr_array - (slope * motion_array + intercept)
+        personal_values = day["motion_hr_personal"].dropna()
+        absolute_values = day["motion_hr"].dropna()
+        paired = day[["motion", "hr_raw"]].dropna()
+        correlation = gain = residual_mean = np.nan
+        if (
+            len(paired) >= 3
+            and paired["motion"].std() > 1e-12
+            and paired["hr_raw"].std() > 1e-12
+        ):
+            motion_values_paired = paired["motion"].to_numpy(dtype=float)
+            hr_values_paired = paired["hr_raw"].to_numpy(dtype=float)
+            correlation = float(np.corrcoef(motion_values_paired, hr_values_paired)[0, 1])
+            gain, intercept = np.polyfit(motion_values_paired, hr_values_paired, 1)
+            residuals = hr_values_paired - (gain * motion_values_paired + intercept)
             positive_residuals = residuals[residuals > 0]
-            hr_residual_mean = float(positive_residuals.mean()) if len(positive_residuals) else 0.0
+            residual_mean = float(positive_residuals.mean()) if len(positive_residuals) else 0.0
 
-        motion_wear_time = len(motion_values) * window_seconds
-        hr_wear_time = len(hr_values) * window_seconds
-        peak_values = day["heart_rate_peak"].dropna()
-        peak_values = peak_values[(peak_values >= min_hr) & (peak_values <= max_hr)]
         rows.append(
             {
                 "date": date,
                 "daily_motion_exertion": float(motion_values.mean()),
-                "daily_hr_motion_exertion": float(hr_values.mean()) if len(hr_values) else None,
-                "daily_peak_hr": (
-                    float(peak_values.max()) if has_hr_stream and len(peak_values) else None
+                "daily_hr_motion_personal_exertion": (
+                    float(personal_values.mean()) if len(personal_values) else np.nan
                 ),
-                "motion_exertion_per_hour": float(motion_values.sum() / motion_wear_time),
-                "hr_motion_exertion_per_hour": (
-                    float(hr_values.sum() / hr_wear_time) if hr_wear_time else None
+                "daily_hr_motion_exertion": (
+                    float(absolute_values.mean()) if len(absolute_values) else np.nan
                 ),
-                "hr_motion_corr": hr_motion_corr if len(paired) >= 3 else None,
-                "hr_motion_gain": hr_motion_gain if len(paired) >= 3 else None,
-                "hr_residual_mean": hr_residual_mean if len(paired) >= 3 else None,
-                "motion_wear_time": motion_wear_time,
-                "hr_motion_wear_time": hr_wear_time if has_sufficient_hr else None,
+                "daily_peak_hr": float(day["hr_raw"].max()) if day["hr_raw"].notna().any() else np.nan,
+                "resting_hr_bpm": resting_hr,
+                "motion_exertion_hours": float(motion_values.sum() * window_seconds / 3600),
+                "hr_motion_personal_exertion_hours": float(
+                    personal_values.sum() * window_seconds / 3600
+                ),
+                "hr_motion_exertion_hours": float(
+                    absolute_values.sum() * window_seconds / 3600
+                ),
+                "motion_wear_time": int(len(motion_values) * window_seconds),
+                "hr_motion_personal_wear_time": int(len(personal_values) * window_seconds),
+                "hr_motion_wear_time": int(len(absolute_values) * window_seconds),
+                "hr_motion_corr": correlation,
+                "hr_motion_gain": float(gain) if np.isfinite(gain) else np.nan,
+                "hr_residual_mean": residual_mean,
             }
         )
 
     daily = pd.DataFrame(rows, columns=("date", *DAILY_FIELDS))
-    daily["daily_peak_hr"] = daily["daily_peak_hr"].astype(object).where(
-        daily["daily_peak_hr"].notna(), None
-    )
-    if has_sufficient_hr:
-        for field in HR_FIELDS:
-            daily[field] = daily[field].astype(object).where(daily[field].notna(), None)
-    else:
-        for field in HR_EXERTION_FIELDS:
-            daily[field] = pd.Series([None] * len(daily), dtype=object)
-
-    summary = {}
+    if daily.empty:
+        daily = pd.DataFrame(columns=("date", *DAILY_FIELDS))
+    summary = {
+        "observed_days": len(daily),
+        "resting_hr_bpm": resting_hr,
+    }
     for field in DAILY_FIELDS:
         if field in EXCLUDED_AGGREGATE_FIELDS:
             continue
         stats = _summarize_daily_values(daily[field], daily["date"])
         for statistic, value in stats.items():
-            summary[f"{statistic}_{field}"] = (
-                None
-                if (
-                    field in HR_EXERTION_FIELDS and not has_sufficient_hr
-                    or field == "daily_peak_hr" and not has_hr_stream
-                )
-                else value
-            )
+            summary[f"{statistic}_{field}"] = value
 
     markers = pd.DataFrame([summary])
     context = MarkerContext(data=data, derived={"exertion": windowed["exertion"].to_dict()})

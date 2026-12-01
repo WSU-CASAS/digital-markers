@@ -9,8 +9,10 @@ Activity-label and audio markers are also available.
 
 ### Exertion
 
-`compute_exertion_markers` computes daily motion-only and
-heart-rate-plus-motion exertion markers, with participant-level summaries.
+`compute_exertion_markers` normalizes acceleration and rotation separately
+against fixed population references, then reports daily motion-only and
+heart-rate-plus-motion exertion markers using both personalized and fixed HR
+scales, with participant-level summaries.
 
 ### Gait
 
@@ -303,11 +305,12 @@ you customize windowing, signal filtering, and HR availability:
 |---|---:|---|
 | `time_window` | `None` | Pandas frequency string for aggregation windows; when unset, uses `window_seconds`. Keep `window_seconds` consistent when changing this frequency because it is also used in wear-time calculations. |
 | `window_seconds` | `30` | Default aggregation window in seconds and the window duration used for wear-time calculations. |
-| `hr_weight`, `motion_weight` | `0.3`, `0.7` | Weights for the HR and motion components of combined exertion. |
-| `min_hr`, `max_hr` | `35`, `220` | Plausible HR bounds used for peak-HR reporting and HR cleaning when enabled. |
+| `hr_weight`, `motion_weight` | `0.3`, `0.7` | Weights for HR and motion in the combined exertion scores. |
+| `acc_weight` | `0.95` | Acceleration share of normalized motion; the remaining share is normalized rotation. |
+| `min_hr`, `max_hr` | `35`, `220` | Valid HR bounds used for normalization and to exclude implausible readings. |
 | `motion_robust_z_max`, `hr_robust_z_max` | `6.0`, `4.0` | Robust outlier cutoffs for motion and HR when signal filtering is enabled. |
 | `min_motion_samples_per_window`, `min_hr_samples_per_window` | `5`, `1` | Minimum samples required to calculate each window's motion or HR measure. |
-| `min_hr_values_for_markers` | `21` | Minimum valid HR samples needed to report HR-derived markers. |
+| `min_hr_values_for_markers` | `20` | Minimum valid HR samples needed to estimate resting HR and report personalized-HR markers. Fixed-scale HR markers can be computed with fewer samples. |
 | `filter_signals` | `False` | Enable robust outlier filtering for motion and HR values. |
 | `use_short_smoothing` | `None` | Enable/disable rolling-median smoothing. `None` follows `filter_signals`; an explicit boolean overrides it. |
 | `motion_smooth_seconds`, `hr_smooth_seconds` | `5`, `15` | Rolling-median window widths in seconds when smoothing is enabled. |
@@ -377,8 +380,9 @@ table: its five-minute records and summaries are in `details`. Use
 rate.
 
 The tables are marker-specific. Exertion daily rows include motion-only and
-HR-plus-motion exertion, peak HR, HR/motion relationships, and wear time;
-participant summaries report statistics across daily measurements. Gait daily
+personalized and fixed-scale HR-plus-motion exertion, resting HR, peak HR,
+exertion hours, HR/motion relationships, and wear time; participant summaries
+report statistics across daily measurements. Gait daily
 rows include step and bout counts, walking duration, cadence, step-interval and
 signal measures; participant summaries include means, standard deviations,
 trends, and valid/recorded day counts. In summary column names, `mean_` denotes
@@ -396,11 +400,12 @@ calendar-day slopes, and lag-one correlations across daily values.
 
 Missing values are meaningful: a value may be unavailable because the stream
 was not supplied or there were too few valid observations. In particular,
-exertion's HR-derived metrics are unavailable when fewer than
-`min_hr_values_for_markers` valid HR samples exist; motion-only results remain
-available. Location can return empty summary tables when there are too few GPS
-fixes or no recorded minutes. Check the relevant counts and detail tables
-instead of replacing missing values with zero.
+personalized-HR exertion requires at least `min_hr_values_for_markers` valid
+HR samples to estimate resting HR; fixed-scale HR exertion and motion-only
+results remain available independently. Location can return empty summary
+tables when there are too few GPS fixes or no recorded minutes. Check the
+relevant counts and detail tables instead of replacing missing values with
+zero.
 
 
 ### Audio
