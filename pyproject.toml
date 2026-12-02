@@ -18,11 +18,11 @@ audio = [
     "faster-whisper",
     "librosa",
     "praat-parselmouth",
+]
+text = [
     "sentence-transformers",
     "spacy",
     "textblob",
-    "torch",
-    "transformers",
     "wordfreq",
 ]
 dev = ["pytest", "pytest-cov", "ruff", "build"]

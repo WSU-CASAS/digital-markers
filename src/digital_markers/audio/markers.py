@@ -1,14 +1,15 @@
+"""Compute acoustic markers and transcripts from participant audio."""
+
 from __future__ import annotations
 
+import hashlib
 import re
-import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.signal import resample_poly
 
 from digital_markers.context import MarkerContext
 from digital_markers.data.audio import AudioRecording
@@ -30,62 +31,9 @@ AUDIO_FEATURES = (
     "spectral_tilt",
     *(f"mfcc_{index}" for index in range(1, 14)),
 )
-LANGUAGE_FEATURES = (
-    "words",
-    "lexical_diversity",
-    "lexical_sophistication",
-    "syntax_complexity",
-    "specificity",
-    "sentiment",
-    "topic_coherence",
-    "topic_shift",
-    "semantic_repetition",
-)
-BEHAVIOR_FEATURES = (
-    "activity_count",
-    "activity_diversity",
-    "household",
-    "community",
-    "social",
-    "physical",
-    "cognitive",
-)
-HEALTH_FEATURES = ("difficulty", "memory", "physical_limit", "assistance", "compensation")
+SUMMARY_SUFFIXES = ("mean", "n_valid", "sd", "slope", "slope_span")
 DATE_PATTERN = re.compile(r"(?<!\d)(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)(?!\d)")
-WORD_PATTERN = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*", re.UNICODE)
-SENTENCE_PATTERN = re.compile(r"(?<=[.!?])\s+|\n+")
-ENGLISH_ACTIVITY_PATTERNS = {
-    "food": r"\b(?:cook(?:ed|ing)?|bak(?:e|ed|ing)|prepar(?:ed|ing) (?:a |the )?(?:meal|food|dinner|lunch|breakfast)|made (?:breakfast|lunch|dinner))\b",
-    "housework": r"\b(?:clean(?:ed|ing)?|vacuum(?:ed|ing)?|laundry|wash(?:ed|ing)? (?:clothes|dishes)|housework|chores)\b",
-    "maintenance": r"\b(?:repair(?:ed|ing)?|fix(?:ed|ing)? (?:a |the )?(?:sink|door|fence|appliance|house)|yard work|mow(?:ed|ing)?|garden(?:ed|ing)?)\b",
-    "errands": r"\b(?:shopp(?:ed|ing)|grocer(?:y|ies)|errands?|went to (?:the )?(?:store|market|pharmacy|bank)|picked up (?:groceries|a prescription))\b",
-    "appointments": r"\b(?:appointment|doctor(?:'s)? visit|dentist|physical therapy|clinic|hospital visit)\b",
-    "outings": r"\b(?:went (?:out|to|over)|drove to|visited (?:a |the )?(?:park|museum|library|restaurant|church)|went for a (?:walk|drive)|left (?:the )?house)\b",
-    "social": r"\b(?:talk(?:ed|ing)? (?:to|with)|chat(?:ted|ting)? with|call(?:ed|ing)? (?:my |a |the )?(?:friend|daughter|son|sister|brother|mother|father)|phone call|visited with|met (?:with |up with )|lunch with|dinner with|friends? over|family over)\b",
-    "physical": r"\b(?:walk(?:ed|ing)?|hik(?:ed|ing)|sw(?:am|im|imming)|exercis(?:ed|ing)|gym|yoga|stretch(?:ed|ing)?|bik(?:ed|ing)|cycl(?:ed|ing)|danc(?:ed|ing)|gardening|yard work)\b",
-    "cognitive": r"\b(?:read(?:ing)? (?:a |the )?(?:book|novel|article|paper)|crossword|puzzle|sudoku|board games?|card games?|knitt?(?:ed|ing)|sew(?:ed|ing)?|paint(?:ed|ing)?|stud(?:y|ied|ying)|learn(?:ed|ing)?|practic(?:ed|ing)? (?:music|piano|guitar)|play(?:ed|ing)? (?:piano|chess|guitar))\b",
-}
-ENGLISH_HEALTH_PATTERNS = {
-    "difficulty": r"\b(?:had trouble|had difficulty|struggl(?:ed|ing)|could not (?:finish|manage|complete|do)|was unable to|hard for me to|difficult for me to|trouble (?:with|doing))\b",
-    "memory": r"\b(?:forgot|forget|couldn.t remember|can.t remember|could not remember|misplaced|lost track of|had trouble remembering)\b",
-    "physical_limit": r"\b(?:too tired to|fatigu(?:e|ed)|exhausted|pain(?:ful)?|sore|dizz(?:y|iness)|weakness|trouble walking|couldn.t walk|could not walk|short of breath)\b",
-    "assistance": r"\b(?:helped me|help from|needed help|assisted me|someone (?:helped|drove) me|asked .{0,40} for help)\b",
-    "compensation": r"\b(?:used (?:a |my )?(?:reminder|calendar|list|notes?|alarm|walker)|set (?:a |an )?(?:reminder|alarm)|wrote (?:it|that) down|made (?:a |my )?list|had to adapt|worked around|figured it out|managed on my own)\b",
-}
-ENGLISH_PATTERNS: dict[str, object] = {
-    "activities": ENGLISH_ACTIVITY_PATTERNS,
-    "health": ENGLISH_HEALTH_PATTERNS,
-    "temporal": r"\b(?:this morning|this afternoon|this evening|last night|yesterday|today|tomorrow|before|after|later|earlier|at \d{1,2}(?::\d{2})?(?: ?[ap]m)?)\b",
-    "detail": r"\b(?:my |our )?(?:husband|wife|daughter|son|friend|neighbor|sister|brother|mother|father|grandchild|family)\b|\b(?:at|in|to|from) (?:the |my |a )?(?:store|park|restaurant|church|library|home|house|garden|hospital|office|school|beach|gym|market|bank|clinic)\b",
-}
-ACTIVITY_DOMAINS = {
-    "household": ("food", "housework", "maintenance"),
-    "community": ("errands", "appointments", "outings"),
-    "social": ("social",),
-    "physical": ("physical",),
-    "cognitive": ("cognitive",),
-}
-ACTIVITY_CATEGORIES = tuple(ENGLISH_ACTIVITY_PATTERNS)
+WORD_PATTERN = re.compile(r"\b\w+\b", re.UNICODE)
 
 
 def _finite(value: object) -> float:
@@ -134,6 +82,8 @@ def _audio_samples(recording: AudioRecording, sample_rate: int = 16_000) -> np.n
         from math import gcd
 
         divisor = gcd(recording.sample_rate_hz, sample_rate)
+        from scipy.signal import resample_poly
+
         samples = resample_poly(
             samples,
             sample_rate // divisor,
@@ -142,7 +92,7 @@ def _audio_samples(recording: AudioRecording, sample_rate: int = 16_000) -> np.n
     return samples
 
 
-def _asr_features(
+def _transcribe(
     source: str | np.ndarray,
     model: object,
     *,
@@ -167,34 +117,40 @@ def _asr_features(
         hallucination_silence_threshold=2.0,
     )
     segments = list(segments_iter)
-    pieces: list[dict[str, object]] = []
+    segment_records: list[dict[str, object]] = []
     words: list[dict[str, object]] = []
-    tokens: list[str] = []
-    word_times: list[tuple[float, float]] = []
-    logprobs: list[float] = []
+    log_probabilities: list[float] = []
     for segment in segments:
-        pieces.append(
-            {"start": float(segment.start), "end": float(segment.end), "text": segment.text.strip()}
+        segment_records.append(
+            {
+                "start": float(segment.start),
+                "end": float(segment.end),
+                "text": segment.text.strip(),
+            }
         )
         if np.isfinite(segment.avg_logprob):
-            logprobs.append(float(segment.avg_logprob))
+            log_probabilities.append(float(segment.avg_logprob))
         for word in segment.words or []:
-            if word.word.strip():
-                tokens.append(word.word.strip())
-            if word.start is not None and word.end is not None and word.end > word.start:
+            if (
+                word.word.strip()
+                and word.start is not None
+                and word.end is not None
+                and word.end > word.start
+            ):
                 words.append(
-                    {"start": float(word.start), "end": float(word.end), "text": word.word}
+                    {
+                        "start": float(word.start),
+                        "end": float(word.end),
+                        "text": word.word,
+                    }
                 )
-                word_times.append((float(word.start), float(word.end)))
     return {
-        "text": " ".join(str(piece["text"]) for piece in pieces).strip(),
-        "segments": pieces,
+        "text": " ".join(str(segment["text"]) for segment in segment_records).strip(),
+        "segments": segment_records,
         "words": words,
-        "tokens": tokens,
-        "word_times": word_times,
-        "language": info.language,
+        "language": str(info.language),
         "language_probability": _finite(info.language_probability),
-        "asr_avg_logprob": _finite(np.mean(logprobs)) if logprobs else np.nan,
+        "asr_avg_logprob": _finite(np.mean(log_probabilities)) if log_probabilities else np.nan,
     }
 
 
@@ -208,74 +164,101 @@ def _intervals_union(intervals: Sequence[tuple[float, float]]) -> list[tuple[flo
     return merged
 
 
-def _spectral_cpp(samples: np.ndarray, sample_rate: int) -> float:
+def _cpp_estimate(samples: np.ndarray, sample_rate: int = 16_000) -> float:
     hop = int(0.01 * sample_rate)
-    frame = int(0.04 * sample_rate)
+    window_size = int(0.04 * sample_rate)
     nfft = 2048
-    if len(samples) < frame:
+    if len(samples) < window_size:
         return np.nan
-    values = []
-    for start in range(0, len(samples) - frame + 1, hop):
-        clip = samples[start : start + frame]
-        if np.sqrt(np.mean(clip * clip)) < 0.008 * np.max(np.abs(samples) + 1e-8):
+    max_amplitude = np.max(np.abs(samples)) + 1e-8
+    quefrency = np.arange(nfft) / sample_rate
+    baseline = (quefrency >= 0.001) & (quefrency <= 0.016)
+    peak = (quefrency >= 0.0033) & (quefrency <= 0.016)
+    baseline_quefrency = quefrency[baseline]
+    centered_quefrency = baseline_quefrency - baseline_quefrency.mean()
+    denominator = np.sum(centered_quefrency**2)
+    window = np.hamming(window_size).astype(np.float32)
+    starts = range(0, len(samples) - window_size + 1, hop)
+    heights: list[float] = []
+    for batch_start in range(0, len(starts), 256):
+        batch_starts = list(starts[batch_start : batch_start + 256])
+        frames = np.stack([samples[start : start + window_size] for start in batch_starts])
+        good = np.sqrt(np.mean(frames * frames, axis=1)) >= 0.008 * max_amplitude
+        if not np.any(good):
             continue
-        spectrum = np.fft.rfft(clip * np.hamming(len(clip)), n=nfft)
-        cepstrum = np.fft.irfft(np.log(np.maximum(np.abs(spectrum), 1e-10)), n=nfft)
-        quefrency = np.arange(len(cepstrum)) / sample_rate
-        baseline = (quefrency >= 0.001) & (quefrency <= 0.016)
-        peak = (quefrency >= 0.0033) & (quefrency <= 0.016)
-        if baseline.sum() < 5 or peak.sum() < 2:
-            continue
-        slope, intercept = np.polyfit(quefrency[baseline], cepstrum[baseline], 1)
-        values.append(
-            np.max(cepstrum[peak] - (slope * quefrency[peak] + intercept)) * 20 / np.log(10)
+        spectra = np.fft.rfft(frames[good] * window, n=nfft, axis=1)
+        cepstrum = np.fft.irfft(
+            np.log(np.maximum(np.abs(spectra), 1e-10)), n=nfft, axis=1
         )
-    return _finite(np.median(values)) if values else np.nan
+        baseline_cepstrum = cepstrum[:, baseline]
+        slopes = (
+            (baseline_cepstrum - baseline_cepstrum.mean(axis=1, keepdims=True))
+            @ centered_quefrency
+        ) / denominator
+        intercepts = baseline_cepstrum.mean(axis=1) - slopes * baseline_quefrency.mean()
+        residual = (
+            cepstrum[:, peak]
+            - slopes[:, None] * quefrency[peak]
+            - intercepts[:, None]
+        )
+        heights.extend((np.max(residual, axis=1) * 20 / np.log(10)).tolist())
+    return _finite(np.median(heights)) if heights else np.nan
 
 
 def _audio_features(
-    samples: np.ndarray,
-    words: int,
-    word_times: Sequence[tuple[float, float]],
-    segments: Sequence[dict[str, object]],
+    samples: np.ndarray, asr: dict[str, object]
 ) -> dict[str, float]:
     import librosa
     import parselmouth
     from parselmouth.praat import call
 
     sample_rate = 16_000
-    result = {name: np.nan for name in AUDIO_FEATURES}
-    result.update(
-        duration=len(samples) / sample_rate, speech_duration=np.nan, voiced_duration=np.nan
-    )
-    if len(samples) < sample_rate // 2 or not np.max(np.abs(samples)) > 1e-6:
+    result = dict.fromkeys(AUDIO_FEATURES, np.nan)
+    if len(samples) < sample_rate // 2 or np.max(np.abs(samples)) <= 1e-6:
         return result
+
+    segments = asr["segments"]
+    words = asr["words"]
+    assert isinstance(segments, list)
+    assert isinstance(words, list)
     speech = _intervals_union(
         [(float(segment["start"]), float(segment["end"])) for segment in segments]
     )
-    result["speech_duration"] = sum(end - start for start, end in speech)
     if not speech:
         return result
     span = max(speech[-1][1] - speech[0][0], 1e-6)
-    timed = sorted((float(start), float(end)) for start, end in word_times if end > start)
-    gaps = [max(0.0, timed[index + 1][0] - timed[index][1]) for index in range(len(timed) - 1)]
-    gaps = [gap for gap in gaps if gap >= 0.20]
-    result["pause_mean"] = _finite(np.mean(gaps)) if gaps else (0.0 if len(timed) > 1 else np.nan)
-    result["pause_sd"] = _finite(np.std(gaps, ddof=1)) if len(gaps) > 1 else np.nan
-    result["pause_fraction"] = _finite(min(1.0, sum(gaps) / span)) if len(timed) > 1 else np.nan
-    result["speech_rate"] = _finite(60 * words / span) if words else np.nan
-    timed_duration = sum(end - start for start, end in timed)
+    timed_words = sorted(
+        (float(word["start"]), float(word["end"]))
+        for word in words
+        if float(word["end"]) > float(word["start"])
+    )
+    gaps = [
+        max(0.0, timed_words[index + 1][0] - timed_words[index][1])
+        for index in range(len(timed_words) - 1)
+    ]
+    pauses = [gap for gap in gaps if gap >= 0.20]
+    word_count = len(words) or len(WORD_PATTERN.findall(str(asr["text"])))
+    result["speech_rate"] = _finite(60 * word_count / span) if word_count else np.nan
+    word_duration = sum(end - start for start, end in timed_words)
     result["articulation_rate"] = (
-        _finite(60 * len(timed) / timed_duration) if timed_duration > 0.1 and timed else np.nan
+        _finite(60 * len(timed_words) / word_duration) if word_duration > 0.1 else np.nan
+    )
+    result["pause_mean"] = (
+        _finite(np.mean(pauses)) if pauses else (0.0 if len(timed_words) > 1 else np.nan)
+    )
+    result["pause_sd"] = _finite(np.std(pauses, ddof=1)) if len(pauses) > 1 else np.nan
+    result["pause_fraction"] = (
+        _finite(min(1.0, sum(pauses) / span)) if len(timed_words) > 1 else np.nan
     )
 
     sound = parselmouth.Sound(samples, sampling_frequency=sample_rate)
     pitch = sound.to_pitch(time_step=0.01, pitch_floor=65, pitch_ceiling=500)
     frequency = pitch.selected_array["frequency"]
     frequency = frequency[(frequency > 0) & np.isfinite(frequency)]
-    result["voiced_duration"] = len(frequency) * 0.01
     if len(frequency) >= 30:
-        result["pitch_sd"] = _finite(np.std(12 * np.log2(frequency / np.median(frequency)), ddof=1))
+        result["pitch_sd"] = _finite(
+            np.std(12 * np.log2(frequency / np.median(frequency)), ddof=1)
+        )
     harmonicity = sound.to_harmonicity_cc(time_step=0.01, minimum_pitch=65)
     result["hnr"] = _finite(call(harmonicity, "Get mean", 0, 0))
     intensity = sound.to_intensity(time_step=0.01, minimum_pitch=65)
@@ -297,9 +280,11 @@ def _audio_features(
     ]
     joined = np.concatenate(clips) if clips else np.array([], dtype=np.float32)
     if len(joined) >= sample_rate:
-        result["cpp"] = _spectral_cpp(joined, sample_rate)
+        result["cpp"] = _cpp_estimate(joined, sample_rate)
     point_process = call(sound, "To PointProcess (periodic, cc)", 65, 500)
-    result["jitter"] = _finite(call(point_process, "Get jitter (local)", 0, 0, 0.0001, 0.02, 1.3))
+    result["jitter"] = _finite(
+        call(point_process, "Get jitter (local)", 0, 0, 0.0001, 0.02, 1.3)
+    )
     result["shimmer"] = _finite(
         call([sound, point_process], "Get shimmer (local)", 0, 0, 0.0001, 0.02, 1.3, 1.6)
     )
@@ -315,260 +300,6 @@ def _audio_features(
         np.polyfit(np.log(frequencies[band]), 10 * np.log10(mean_power + 1e-12), 1)[0]
     )
     return result
-
-
-class _TextModels:
-    def __init__(self, syntax_models: Mapping[str, str] | None = None) -> None:
-        self.embedder: object | None = None
-        self.parsers: dict[str, object] = {}
-        self.parser_names = {"en": "en_core_web_sm", "es": "es_core_news_sm"}
-        self.parser_names.update(syntax_models or {})
-        self.parser_load_attempted: set[str] = set()
-        self.english_sentiment: object | None = None
-        self.multilingual_sentiment: object | None = None
-        from sentence_transformers import SentenceTransformer
-
-        self.embedder = SentenceTransformer(
-            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-        )
-        try:
-            from textblob import TextBlob
-        except ImportError:
-            warnings.warn("TextBlob unavailable; English sentiment markers will be missing")
-        else:
-            self.english_sentiment = TextBlob
-
-    def parser(self, language: str) -> object | None:
-        if language in self.parsers:
-            return self.parsers[language]
-        model_name = self.parser_names.get(language)
-        if model_name is None or language in self.parser_load_attempted:
-            return None
-        self.parser_load_attempted.add(language)
-        try:
-            import spacy
-        except ImportError:
-            warnings.warn(
-                f"spaCy unavailable; syntax complexity will be missing for {language!r}"
-            )
-            return None
-        try:
-            parser = spacy.load(model_name)
-        except OSError:
-            warnings.warn(
-                f"spaCy model {model_name!r} unavailable; syntax complexity "
-                f"will be missing for {language!r}"
-            )
-            return None
-        self.parsers[language] = parser
-        return parser
-
-    def sentiment(self, text: str, language: str) -> float:
-        if language == "en" and self.english_sentiment is not None:
-            return _finite(self.english_sentiment(text).sentiment.polarity)
-        if self.multilingual_sentiment is None:
-            from transformers import pipeline
-
-            self.multilingual_sentiment = pipeline(
-                "text-classification",
-                model="lxyuan/distilbert-base-multilingual-cased-sentiments-student",
-                truncation=True,
-            )
-        prediction = self.multilingual_sentiment(text[:2000], truncation=True)[0]
-        sign = {"positive": 1.0, "negative": -1.0, "neutral": 0.0}.get(prediction["label"].lower())
-        return _finite(sign * prediction["score"]) if sign is not None else np.nan
-
-
-def _validate_text_patterns(
-    text_patterns: Mapping[str, Mapping[str, object]] | None,
-) -> dict[str, dict[str, object]]:
-    allowed_sections = {"activities", "health", "temporal", "detail"}
-    validated: dict[str, dict[str, object]] = {"en": dict(ENGLISH_PATTERNS)}
-    for language, pattern_set in (text_patterns or {}).items():
-        if not isinstance(language, str) or not language.strip():
-            raise ValueError("text_patterns language keys must be non-empty language codes")
-        if not isinstance(pattern_set, Mapping):
-            raise TypeError(f"text_patterns[{language!r}] must be a mapping")
-        unknown = set(pattern_set) - allowed_sections
-        if unknown:
-            raise ValueError(f"Unknown text pattern sections for {language!r}: {sorted(unknown)}")
-        merged = dict(validated.get(language, {}))
-        for section, patterns in pattern_set.items():
-            if section in {"activities", "health"}:
-                if not isinstance(patterns, Mapping):
-                    raise ValueError(f"text_patterns[{language!r}][{section!r}] must be a mapping")
-                expected = (
-                    set(ACTIVITY_CATEGORIES) if section == "activities" else set(HEALTH_FEATURES)
-                )
-                unknown_patterns = set(patterns) - expected
-                if unknown_patterns:
-                    raise ValueError(
-                        f"Unknown {section} pattern names for {language!r}: "
-                        f"{sorted(unknown_patterns)}"
-                    )
-                existing = merged.get(section, {})
-                merged[section] = (
-                    {**existing, **patterns} if isinstance(existing, Mapping) else dict(patterns)
-                )
-                for expression in patterns.values():
-                    if not isinstance(expression, str):
-                        raise TypeError("text patterns must be regular-expression strings")
-                    try:
-                        re.compile(expression, re.IGNORECASE)
-                    except re.error as exc:
-                        raise ValueError(f"Invalid text pattern {expression!r}: {exc}") from exc
-            else:
-                if not isinstance(patterns, str):
-                    raise TypeError(f"text_patterns[{language!r}][{section!r}] must be a string")
-                try:
-                    re.compile(patterns, re.IGNORECASE)
-                except re.error as exc:
-                    raise ValueError(f"Invalid text pattern {patterns!r}: {exc}") from exc
-                merged[section] = patterns
-        validated[language] = merged
-    return validated
-
-
-def _text_features(
-    text: str,
-    transcript_tokens: Sequence[str],
-    utterances: Sequence[str],
-    models: _TextModels,
-    *,
-    language: str,
-    min_words: int,
-    include_behavior: bool,
-    include_health: bool,
-    patterns: Mapping[str, object] | None,
-) -> dict[str, float | int]:
-    features: dict[str, float | int] = {name: np.nan for name in LANGUAGE_FEATURES}
-    if include_behavior:
-        features.update({name: np.nan for name in BEHAVIOR_FEATURES})
-    if include_health:
-        features.update({name: np.nan for name in HEALTH_FEATURES})
-    words = [token.casefold() for token in transcript_tokens if token and not token.isspace()]
-    if not words:
-        words = [token.casefold() for token in WORD_PATTERN.findall(text)]
-    count = len(words)
-    informative = count >= min_words
-    features.update(words=count, informative=int(informative))
-    if count >= 30:
-        features["lexical_diversity"] = _mtld(words)
-    if count >= 8:
-        try:
-            from wordfreq import zipf_frequency
-        except ImportError:
-            warnings.warn("wordfreq unavailable; lexical-sophistication markers will be missing")
-        else:
-            parser = models.parser(language)
-            stop_words = parser.Defaults.stop_words if parser is not None else set()
-            content_words = [word for word in words if word not in stop_words and len(word) > 2]
-            if len(content_words) >= 4:
-                frequencies = [zipf_frequency(word, language) for word in content_words]
-                features["lexical_sophistication"] = _finite(
-                    np.mean([7 - min(7, max(0, frequency)) for frequency in frequencies])
-                )
-    sentences = [sentence.strip() for sentence in SENTENCE_PATTERN.split(text) if sentence.strip()]
-    parser = models.parser(language) if count >= 6 else None
-    if parser is not None and count >= 6:
-        doc = parser(text[: parser.max_length])
-        parsed_sentences = [sentence for sentence in doc.sents if sentence.text.strip()]
-        clauses = sum(
-            token.dep_ in {"ROOT", "ccomp", "xcomp", "advcl", "relcl", "acl", "conj"}
-            and token.pos_ in {"VERB", "AUX"}
-            for token in doc
-        )
-        if parsed_sentences:
-            sentences = [sentence.text.strip() for sentence in parsed_sentences]
-            features["syntax_complexity"] = _finite(clauses / len(parsed_sentences))
-    if informative and models.embedder is not None:
-        eligible = [
-            utterance.strip()
-            for utterance in (utterances or sentences)
-            if utterance.strip() and len(WORD_PATTERN.findall(utterance)) >= 3
-        ]
-        if len(eligible) >= 2:
-            vectors = models.embedder.encode(
-                eligible, normalize_embeddings=True, show_progress_bar=False
-            )
-            similarities = np.sum(vectors[:-1] * vectors[1:], axis=1)
-            features["topic_coherence"] = _finite(np.mean(similarities))
-            features["topic_shift"] = _finite(np.mean(similarities < 0.25))
-            features["semantic_repetition"] = _finite(np.mean(similarities > 0.90))
-    if informative:
-        if count >= 4:
-            features["sentiment"] = models.sentiment(text, language)
-        active_patterns = patterns or {}
-        activity_patterns = active_patterns.get("activities", {})
-        health_patterns = active_patterns.get("health", {})
-        temporal_pattern = active_patterns.get("temporal")
-        detail_pattern = active_patterns.get("detail")
-        if isinstance(activity_patterns, Mapping):
-            activity_hits = {
-                name: bool(re.search(pattern, text, re.IGNORECASE))
-                for name, pattern in activity_patterns.items()
-            }
-            if include_behavior and activity_patterns:
-                features["activity_count"] = sum(
-                    len(re.findall(pattern, text, re.IGNORECASE))
-                    for pattern in activity_patterns.values()
-                )
-                features["activity_diversity"] = sum(activity_hits.values())
-                for domain, categories in ACTIVITY_DOMAINS.items():
-                    matching = [activity_hits[key] for key in categories if key in activity_hits]
-                    if matching:
-                        features[domain] = int(any(matching))
-            if activity_patterns and (temporal_pattern or detail_pattern):
-                matched_sentences = [
-                    sentence
-                    for sentence in sentences
-                    if (language != "en" or len(WORD_PATTERN.findall(sentence)) >= 3)
-                    if any(
-                        re.search(pattern, sentence, re.IGNORECASE)
-                        for pattern in activity_patterns.values()
-                    )
-                ]
-                if matched_sentences:
-                    features["specificity"] = _finite(
-                        np.mean(
-                            [
-                                bool(
-                                    (
-                                        temporal_pattern
-                                        and re.search(temporal_pattern, sentence, re.IGNORECASE)
-                                    )
-                                    or (
-                                        detail_pattern
-                                        and re.search(detail_pattern, sentence, re.IGNORECASE)
-                                    )
-                                )
-                                for sentence in matched_sentences
-                            ]
-                        )
-                    )
-        if include_health and isinstance(health_patterns, Mapping):
-            for marker, pattern in health_patterns.items():
-                features[marker] = int(bool(re.search(pattern, text, re.IGNORECASE)))
-    return features
-
-
-def _mtld(tokens: list[str], threshold: float = 0.72) -> float:
-    def direction(sequence: list[str]) -> float:
-        seen: set[str] = set()
-        count = 0
-        factors = 0.0
-        for token in sequence:
-            seen.add(token)
-            count += 1
-            if len(seen) / count <= threshold:
-                factors += 1
-                seen = set()
-                count = 0
-        if count:
-            factors += (1 - len(seen) / count) / (1 - threshold)
-        return len(sequence) / factors if factors else np.nan
-
-    return _finite(np.nanmean([direction(tokens), direction(tokens[::-1])]))
 
 
 def _create_whisper_model(model_name: str, device: str) -> tuple[object, str]:
@@ -590,84 +321,75 @@ def _create_whisper_model(model_name: str, device: str) -> tuple[object, str]:
 
 def _analyze_recording(
     recording: AudioRecording,
+    participant_id: str,
     model: object,
-    text_models: _TextModels,
     *,
     language: str,
     beam_size: int,
-    min_words: int,
-    include_behavior: bool,
-    include_health: bool,
-    pattern_sets: Mapping[str, Mapping[str, object]],
 ) -> dict[str, object]:
     samples = _audio_samples(recording)
-    source: str | np.ndarray = str(recording.path) if recording.path is not None else samples
-    asr = _asr_features(source, model, language=language, beam_size=beam_size)
-    detected_language = str(asr["language"])
-    text = _text_features(
-        str(asr["text"]),
-        asr["tokens"],
-        [str(segment["text"]) for segment in asr["segments"]],
-        text_models,
-        language=detected_language,
-        min_words=min_words,
-        include_behavior=include_behavior,
-        include_health=include_health,
-        patterns=pattern_sets.get(
-            detected_language,
-            pattern_sets.get(detected_language.split("-")[0]),
-        ),
-    )
-    acoustics = _audio_features(
-        samples,
-        len(asr["tokens"]) or int(text["words"]),
-        asr["word_times"],
-        asr["segments"],
-    )
+    source = str(recording.path) if recording.path is not None else samples
+    asr = _transcribe(source, model, language=language, beam_size=beam_size)
+    filename = recording.filename
+    file_path = str(recording.path.resolve()) if recording.path is not None else filename
+    word_count = len(WORD_PATTERN.findall(str(asr["text"])))
     return {
-        "filename": recording.filename,
-        "date": _date_from_filename(recording.filename),
-        **asr,
-        **text,
-        **acoustics,
+        "id": participant_id,
+        "filename": filename,
+        "file": file_path,
+        "date": _date_from_filename(filename),
+        "language": asr["language"],
+        "word_count": word_count,
+        "text": asr["text"],
+        "segments": asr["segments"],
+        "words": asr["words"],
+        **_audio_features(samples, asr),
     }
 
 
-def _aggregate_recordings(recordings: pd.DataFrame, features: Sequence[str]) -> pd.DataFrame:
-    languages = sorted(set(recordings["language"].dropna().astype(str)))
-    result: dict[str, object] = {
-        "id": recordings["id"].iloc[0],
-        "n_recordings": len(recordings),
-        "language": languages[0] if len(languages) == 1 else ("mixed" if languages else ""),
-        "informative_count": int(recordings["informative"].fillna(0).sum()),
-    }
-    dated = recordings[recordings["date"].notna()]
-    for feature in features:
-        valid = pd.to_numeric(recordings[feature], errors="coerce").dropna()
-        result[f"{feature}_mean"] = _finite(valid.mean()) if len(valid) else np.nan
-        result[f"{feature}_n_valid"] = len(valid)
-        if len(dated):
-            by_date = dated.groupby("date")[feature].mean().dropna().sort_index()
-            values = (
-                by_date.to_numpy(dtype=float)
-                if len(dated) == len(recordings)
-                else valid.to_numpy(dtype=float)
+def _aggregate_recordings(recordings: pd.DataFrame) -> pd.DataFrame:
+    columns = ["id", "n_recordings", "informative_count"] + [
+        f"{feature}_{suffix}" for feature in AUDIO_FEATURES for suffix in SUMMARY_SUFFIXES
+    ]
+    rows = []
+    for participant_id, group in recordings.groupby("id", sort=True):
+        row: dict[str, object] = {
+            "id": participant_id,
+            "n_recordings": len(group),
+            "informative_count": int((group["word_count"] >= 8).sum()),
+        }
+        dated = group[group["date"].notna()]
+        for feature in AUDIO_FEATURES:
+            values = pd.to_numeric(group[feature], errors="coerce").dropna()
+            daily = (
+                dated.groupby("date")[feature].mean().dropna().sort_index()
+                if len(dated)
+                else pd.Series(dtype=float)
             )
-        else:
-            values = valid.to_numpy(dtype=float)
-        result[f"{feature}_sd"] = _finite(np.std(values, ddof=1)) if len(values) >= 2 else np.nan
-        result[f"{feature}_slope"] = np.nan
-        result[f"{feature}_slope_span"] = np.nan
-        by_date = dated.groupby("date")[feature].mean().dropna().sort_index()
-        if len(by_date) >= 2:
-            days = (
-                pd.to_datetime(by_date.index) - pd.to_datetime(by_date.index[0])
-            ).days.to_numpy()
-            years = days / 365.25
-            if np.ptp(years) > 0:
-                result[f"{feature}_slope"] = _finite(np.polyfit(years, by_date.to_numpy(), 1)[0])
-                result[f"{feature}_slope_span"] = _finite(by_date.iloc[-1] - by_date.iloc[0])
-    return pd.DataFrame([result])
+            sample = (
+                daily.to_numpy(dtype=float)
+                if len(dated) == len(group)
+                else values.to_numpy(dtype=float)
+            )
+            row[f"{feature}_mean"] = _finite(values.mean()) if len(values) else np.nan
+            row[f"{feature}_n_valid"] = len(values)
+            row[f"{feature}_sd"] = (
+                _finite(np.std(sample, ddof=1)) if len(sample) >= 2 else np.nan
+            )
+            row[f"{feature}_slope"] = np.nan
+            row[f"{feature}_slope_span"] = np.nan
+            if len(daily) >= 2:
+                days = (
+                    pd.to_datetime(daily.index) - pd.to_datetime(daily.index[0])
+                ).days.to_numpy()
+                years = days / 365.25
+                if np.ptp(years) > 0:
+                    row[f"{feature}_slope"] = _finite(
+                        np.polyfit(years, daily.to_numpy(dtype=float), 1)[0]
+                    )
+                    row[f"{feature}_slope_span"] = _finite(daily.iloc[-1] - daily.iloc[0])
+        rows.append(row)
+    return pd.DataFrame(rows, columns=columns)
 
 
 def compute_audio_markers(
@@ -677,59 +399,36 @@ def compute_audio_markers(
     model: str = "large-v3",
     device: str = "auto",
     beam_size: int = 5,
-    min_words: int = 8,
-    include_behavior: bool = False,
-    include_health: bool = False,
-    text_patterns: Mapping[str, Mapping[str, object]] | None = None,
-    syntax_models: Mapping[str, str] | None = None,
 ) -> MarkerResult:
-    """Compute audio and transcript markers for a participant's recordings.
-
-    Audio inputs are supplied in ``ParticipantData.audio`` as ``AudioRecording``
-    instances. The returned per-recording table includes transcript text; nothing
-    is written to disk by this function. English behavior and health patterns are
-    built in; provide per-language ``text_patterns`` for other languages.
-    """
+    """Compute acoustic markers and transcripts from a participant's audio."""
     if not data.audio:
         raise ValueError("Missing required data for audio: audio")
     if not isinstance(language, str) or not language.strip():
         raise ValueError("language must be 'auto' or a non-empty language code")
     if device not in {"auto", "cpu", "cuda"}:
         raise ValueError("device must be 'auto', 'cpu', or 'cuda'")
-    if beam_size < 1 or min_words < 1:
-        raise ValueError("beam_size and min_words must be positive")
+    if beam_size < 1:
+        raise ValueError("beam_size must be positive")
 
-    pattern_sets = _validate_text_patterns(text_patterns)
     whisper_model, selected_device = _create_whisper_model(model, device)
-    text_models = _TextModels(syntax_models)
-    feature_names = list(AUDIO_FEATURES + LANGUAGE_FEATURES)
-    if include_behavior:
-        feature_names.extend(BEHAVIOR_FEATURES)
-    if include_health:
-        feature_names.extend(HEALTH_FEATURES)
-    rows = []
-    for recording in data.audio:
-        row = _analyze_recording(
-            recording,
-            whisper_model,
-            text_models,
-            language=language,
-            beam_size=beam_size,
-            min_words=min_words,
-            include_behavior=include_behavior,
-            include_health=include_health,
-            pattern_sets=pattern_sets,
-        )
-        row["id"] = data.participant_id
-        rows.append(row)
-    per_recording = pd.DataFrame(rows)
-    for feature in feature_names:
-        if feature not in per_recording:
-            per_recording[feature] = np.nan
-    markers = _aggregate_recordings(per_recording, feature_names)
+    recordings = pd.DataFrame(
+        [
+            _analyze_recording(
+                recording,
+                data.participant_id,
+                whisper_model,
+                language=language,
+                beam_size=beam_size,
+            )
+            for recording in data.audio
+        ]
+    )
+    for feature in AUDIO_FEATURES:
+        if feature not in recordings:
+            recordings[feature] = np.nan
     return MarkerResult(
-        markers=markers,
-        details={"recordings": per_recording},
+        markers=_aggregate_recordings(recordings),
+        details={"recordings": recordings},
         metadata={
             "marker": "audio",
             "participant_id": data.participant_id,
@@ -737,20 +436,18 @@ def compute_audio_markers(
             "device": selected_device,
             "language": language,
             "beam_size": beam_size,
-            "min_words": min_words,
-            "include_behavior": include_behavior,
-            "include_health": include_health,
-            "text_pattern_languages": sorted(text_patterns or {}),
-            "syntax_model_languages": sorted(syntax_models or {}),
         },
         context=MarkerContext(data),
     )
 
 
 def write_audio_transcripts(
-    result: MarkerResult, output_directory: str | Path, *, suffix: str = "-transcript"
+    result: MarkerResult,
+    output_directory: str | Path,
+    *,
+    suffix: str | None = None,
 ) -> list[Path]:
-    """Write transcripts using each original filename stem and the optional suffix."""
+    """Write transcripts using participant-prefixed, collision-resistant names."""
     if "recordings" not in result.details:
         raise ValueError("MarkerResult does not contain details['recordings']")
     recordings = result.details["recordings"]
@@ -765,7 +462,16 @@ def write_audio_transcripts(
         text = row.text
         if not filename or filename == "nan" or not isinstance(text, str):
             raise ValueError("each recording must have a filename and transcript text")
-        target_name = f"{Path(filename).stem}{suffix}.txt"
+        stem = Path(filename).stem
+        if suffix is not None:
+            target_name = f"{stem}{suffix}.txt"
+        else:
+            participant_id = getattr(
+                row, "id", result.metadata.get("participant_id", "")
+            )
+            file_path = getattr(row, "file", filename)
+            digest = hashlib.sha1(str(Path(file_path).expanduser().resolve()).encode("utf-8"))
+            target_name = f"{participant_id}_{stem}_{digest.hexdigest()[:10]}.txt"
         if target_name.casefold() in used_names:
             raise ValueError(f"Transcript output name collision: {target_name}")
         used_names.add(target_name.casefold())

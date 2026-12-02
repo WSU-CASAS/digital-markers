@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from digital_markers.data.audio import AudioRecording
+from digital_markers.data.text import TextRecording
 from digital_markers.data.validation import canonicalize_columns
 
 
@@ -21,6 +22,7 @@ class ParticipantData:
     location: pd.DataFrame | None = None
     activity: pd.DataFrame | None = None
     audio: list[AudioRecording] | None = None
+    text: list[TextRecording] | None = None
 
     def __post_init__(self) -> None:
         if self.motion is not None:
