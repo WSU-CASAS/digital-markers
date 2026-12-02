@@ -11,10 +11,16 @@ from digital_markers.exertion.markers import (
 )
 
 DAILY_FIELDS = (
-    "date", "daily_motion_exertion", "daily_hr_motion_exertion", "daily_peak_hr",
-    "motion_exertion_per_hour", "hr_motion_exertion_per_hour", "hr_motion_corr",
-    "hr_motion_gain", "hr_residual_mean", "motion_wear_time", "hr_motion_wear_time",
+    "date", "daily_motion_exertion", "daily_hr_motion_personal_exertion",
+    "daily_hr_motion_exertion", "daily_peak_hr", "resting_hr_bpm",
+    "motion_exertion_hours", "hr_motion_personal_exertion_hours",
+    "hr_motion_exertion_hours", "motion_wear_time", "hr_motion_personal_wear_time",
+    "hr_motion_wear_time", "hr_motion_corr", "hr_motion_gain", "hr_residual_mean",
 )
+EXCLUDED_AGGREGATE_FIELDS = {
+    "motion_wear_time", "hr_motion_personal_wear_time", "hr_motion_wear_time",
+    "resting_hr_bpm",
+}
 
 
 def _with_rotation_columns(motion: pd.DataFrame) -> pd.DataFrame:
@@ -68,6 +74,33 @@ def test_motion_window_requires_five_samples_by_default():
     assert result.daily["daily_motion_exertion"].iloc[0] > 0
 
 
+def test_motion_uses_separate_population_p99_normalization():
+    from digital_markers.exertion.markers import ACC_REF_P99, ROT_REF_P99
+
+    timestamps = pd.date_range("2026-01-01", periods=5, freq="5s")
+    offsets = np.array([-0.1, -0.05, 0.0, 0.05, 0.1])
+    motion = pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "acceleration_x": ACC_REF_P99 + offsets,
+            "acceleration_y": 0.0,
+            "acceleration_z": 0.0,
+            "rotation_rate_x": ROT_REF_P99 + offsets,
+            "rotation_rate_y": 0.0,
+            "rotation_rate_z": 0.0,
+        }
+    )
+
+    result = compute_exertion_markers(
+        ParticipantData(participant_id="P001", motion=motion)
+    )
+
+    window = result.details["windowed_exertion"].iloc[0]
+    np.testing.assert_allclose(window["acc_norm"], 0.99)
+    np.testing.assert_allclose(window["rot_norm"], 0.99)
+    np.testing.assert_allclose(window["motion"], 0.99)
+
+
 def test_exertion_signals_use_time_based_median_smoothing():
     motion_timestamps = pd.date_range("2026-01-01", periods=4, freq="1s")
     heart_rate_timestamps = pd.date_range("2026-01-01", periods=4, freq="5s")
@@ -105,15 +138,11 @@ def test_exertion_markers_are_computed_from_motion_and_hr():
     assert result.daily["daily_motion_exertion"].notna().all()
     assert list(result.daily.columns) == list(DAILY_FIELDS)
     assert list(result.markers.columns) == [
+        "observed_days", "resting_hr_bpm",
         *(
             f"{stat}_{field}"
             for field in DAILY_FIELDS[1:]
-            if field not in {
-                "motion_exertion_per_hour",
-                "hr_motion_exertion_per_hour",
-                "motion_wear_time",
-                "hr_motion_wear_time",
-            }
+            if field not in EXCLUDED_AGGREGATE_FIELDS
             for stat in ("mean", "std", "ac1", "slope")
         ),
     ]
@@ -167,7 +196,7 @@ def test_exertion_excludes_detected_nonwear_time():
     )
 
     assert result.daily["motion_wear_time"].iloc[0] == 60
-    assert result.details["windowed_exertion"]["motion_exertion"].notna().sum() == 2
+    assert result.details["windowed_exertion"]["motion"].notna().sum() == 2
 
 
 def test_exertion_excludes_nonwear_heart_rate_from_markers():
@@ -199,11 +228,10 @@ def test_exertion_excludes_nonwear_heart_rate_from_markers():
     )
 
     windowed = result.details["windowed_exertion"]
-    assert result.daily["daily_peak_hr"].iloc[0] == 79.0
+    assert result.daily["daily_peak_hr"].iloc[0] == 69.5
     assert result.daily["hr_motion_wear_time"].iloc[0] == 60
-    np.testing.assert_allclose(windowed["hr_component"].iloc[:2], [0.5, 0.5])
-    assert windowed["heart_rate_peak"].iloc[:2].max() == 79.0
-    assert windowed["heart_rate_peak"].iloc[2:].isna().all()
+    assert windowed["hr_raw"].iloc[:2].max() == 69.5
+    assert windowed["hr_raw"].iloc[2:].isna().all()
 
 
 def test_exertion_daily_and_summary_statistics_follow_reference_formulas():
@@ -232,27 +260,30 @@ def test_exertion_daily_and_summary_statistics_follow_reference_formulas():
     daily = result.daily
     summary = result.markers.iloc[0]
     first_windows = result.details["windowed_exertion"].loc["2026-01-01"]
-    paired = first_windows[["motion_component", "hr_component"]].dropna()
-    gain, intercept = np.polyfit(paired["motion_component"], paired["hr_component"], 1)
-    residuals = paired["hr_component"] - (gain * paired["motion_component"] + intercept)
+    paired = first_windows[["motion", "hr_raw"]].dropna()
+    gain, intercept = np.polyfit(paired["motion"], paired["hr_raw"], 1)
+    residuals = paired["hr_raw"] - (gain * paired["motion"] + intercept)
 
     assert len(daily) == 3
     assert daily["daily_peak_hr"].tolist() == [80.0, 82.0, 84.0]
     assert daily["motion_wear_time"].tolist() == [630, 630, 630]
     assert daily["hr_motion_wear_time"].tolist() == [630, 630, 630]
-    np.testing.assert_allclose(daily["motion_exertion_per_hour"], daily["daily_motion_exertion"] / 30)
     np.testing.assert_allclose(
-        daily["hr_motion_exertion_per_hour"].to_numpy(dtype=float),
-        daily["daily_hr_motion_exertion"].to_numpy(dtype=float) / 30,
+        daily["motion_exertion_hours"],
+        daily["daily_motion_exertion"] * daily["motion_wear_time"] / 3600,
+    )
+    np.testing.assert_allclose(
+        daily["hr_motion_exertion_hours"],
+        daily["daily_hr_motion_exertion"] * daily["hr_motion_wear_time"] / 3600,
     )
     np.testing.assert_allclose(daily["hr_motion_corr"].iloc[0], paired.corr().iloc[0, 1])
     np.testing.assert_allclose(daily["hr_motion_gain"].iloc[0], gain)
     np.testing.assert_allclose(daily["hr_residual_mean"].iloc[0], residuals[residuals > 0].mean())
     np.testing.assert_allclose(summary["mean_daily_motion_exertion"], daily["daily_motion_exertion"].mean())
-    np.testing.assert_allclose(summary["std_daily_motion_exertion"], daily["daily_motion_exertion"].std(ddof=0))
+    np.testing.assert_allclose(summary["std_daily_motion_exertion"], daily["daily_motion_exertion"].std(ddof=1))
     np.testing.assert_allclose(summary["mean_daily_peak_hr"], 82.0)
-    np.testing.assert_allclose(summary["std_daily_peak_hr"], np.sqrt(8 / 3))
-    np.testing.assert_allclose(summary["ac1_daily_peak_hr"], 0.0)
+    np.testing.assert_allclose(summary["std_daily_peak_hr"], 2.0)
+    assert np.isnan(summary["ac1_daily_peak_hr"])
     np.testing.assert_allclose(summary["slope_daily_peak_hr"], 2.0)
 
 
@@ -281,9 +312,9 @@ def test_exertion_keeps_motion_day_when_hr_is_missing_that_day():
 
     assert len(result.daily) == 2
     assert result.daily["daily_motion_exertion"].notna().all()
-    assert result.daily["daily_hr_motion_exertion"].iloc[0] is not None
-    assert result.daily["daily_hr_motion_exertion"].iloc[1] is None
-    assert result.daily["daily_peak_hr"].iloc[1] is None
+    assert pd.notna(result.daily["daily_hr_motion_exertion"].iloc[0])
+    assert pd.isna(result.daily["daily_hr_motion_exertion"].iloc[1])
+    assert pd.isna(result.daily["daily_peak_hr"].iloc[1])
     assert result.daily["hr_motion_wear_time"].iloc[1] == 0
 
 
@@ -305,7 +336,7 @@ def test_exertion_has_stable_outputs_without_valid_motion_windows():
     assert result.daily.empty
     assert result.daily.empty
     assert np.isnan(result.markers["mean_daily_motion_exertion"].iloc[0])
-    assert result.markers["mean_daily_hr_motion_exertion"].iloc[0] is None
+    assert np.isnan(result.markers["mean_daily_hr_motion_exertion"].iloc[0])
 
 
 def test_exertion_summary_autocorrelation_uses_consecutive_calendar_days():
@@ -314,7 +345,7 @@ def test_exertion_summary_autocorrelation_uses_consecutive_calendar_days():
 
     summary = _summarize_daily_values(values, dates)
 
-    np.testing.assert_allclose(summary["ac1"], 0.6)
+    assert np.isnan(summary["ac1"])
 
 
 def test_exertion_marker_tuning_can_be_overridden():
@@ -348,9 +379,9 @@ def test_exertion_marker_tuning_can_be_overridden():
     )
 
     windowed = result.details["windowed_exertion"]
-    assert windowed["exertion"].iloc[0] == windowed["hr_component"].iloc[0]
+    assert windowed["exertion"].iloc[0] == windowed["hr_personal"].iloc[0]
     assert result.daily["motion_wear_time"].iloc[0] == len(windowed) * 45
-    assert result.daily["hr_motion_wear_time"].iloc[0] == len(windowed) * 45
+    assert result.daily["hr_motion_personal_wear_time"].iloc[0] == len(windowed) * 45
 
 
 def test_exertion_canonicalizes_required_columns_and_ignores_extras():
@@ -408,7 +439,7 @@ def test_exertion_reports_missing_required_canonical_columns():
         raise AssertionError("Expected missing motion columns to raise ValueError")
 
 
-def test_exertion_runs_without_heart_rate_and_returns_none_for_hr_markers():
+def test_exertion_runs_without_heart_rate_and_returns_empty_hr_markers():
     timestamps = pd.date_range("2026-01-01", periods=4, freq="30s")
     motion = pd.DataFrame(
         {
@@ -426,17 +457,17 @@ def test_exertion_runs_without_heart_rate_and_returns_none_for_hr_markers():
     )
 
     assert result.markers["mean_daily_motion_exertion"].iloc[0] > 0
-    assert result.markers["mean_daily_peak_hr"].iloc[0] is None
-    assert result.markers["mean_hr_motion_corr"].iloc[0] is None
-    assert result.markers["mean_hr_motion_gain"].iloc[0] is None
-    assert result.markers["mean_hr_residual_mean"].iloc[0] is None
-    assert result.daily["daily_peak_hr"].map(lambda value: value is None).all()
-    assert result.daily["hr_motion_wear_time"].map(lambda value: value is None).all()
-    assert result.details["windowed_exertion"]["hr_motion_exertion"].map(lambda value: value is None).all()
-    assert result.details["windowed_exertion"]["hr_component"].map(lambda value: value is None).all()
+    assert np.isnan(result.markers["mean_daily_peak_hr"].iloc[0])
+    assert np.isnan(result.markers["mean_hr_motion_corr"].iloc[0])
+    assert np.isnan(result.markers["mean_hr_motion_gain"].iloc[0])
+    assert np.isnan(result.markers["mean_hr_residual_mean"].iloc[0])
+    assert result.daily["daily_peak_hr"].isna().all()
+    assert result.daily["hr_motion_wear_time"].eq(0).all()
+    assert result.details["windowed_exertion"]["motion_hr"].isna().all()
+    assert result.details["windowed_exertion"]["hr_personal"].isna().all()
 
 
-def test_exertion_returns_none_for_hr_markers_below_sample_threshold():
+def test_exertion_estimates_resting_hr_at_twenty_samples():
     timestamps = pd.date_range("2026-01-01", periods=20, freq="30s")
     motion = pd.DataFrame(
         {
@@ -457,8 +488,8 @@ def test_exertion_returns_none_for_hr_markers_below_sample_threshold():
     assert result.markers["mean_daily_motion_exertion"].iloc[0] > 0
     assert result.markers["mean_daily_peak_hr"].iloc[0] == 98.0
     assert result.daily["daily_peak_hr"].iloc[0] == 98.0
-    assert result.details["windowed_exertion"]["hr_motion_exertion"].map(lambda value: value is None).all()
-    assert result.details["windowed_exertion"]["hr_component"].map(lambda value: value is None).all()
+    np.testing.assert_allclose(result.daily["resting_hr_bpm"].iloc[0], 59.95)
+    assert result.details["windowed_exertion"]["hr_personal"].notna().all()
 
 
 def test_optional_heart_rate_stream_still_requires_its_required_columns():

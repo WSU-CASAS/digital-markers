@@ -3,14 +3,16 @@
 `digital-markers` is an open-source Python library from the CASAS Lab at
 Washington State University. The package computes marker families from
 wearable sensor data: exertion, gait, location, and behavioral routine.
-Activity-label and audio markers are also available.
+Activity-label, audio, and transcript-text markers are also available.
 
 ## Supported markers
 
 ### Exertion
 
-`compute_exertion_markers` computes daily motion-only and
-heart-rate-plus-motion exertion markers, with participant-level summaries.
+`compute_exertion_markers` normalizes acceleration and rotation separately
+against fixed population references, then reports daily motion-only and
+heart-rate-plus-motion exertion markers using both personalized and fixed HR
+scales, with participant-level summaries.
 
 ### Gait
 
@@ -21,13 +23,15 @@ measures.
 ### Location
 
 `compute_location_markers` returns participant-level and daily location
-measurements, plus home-location and staypoint tables in `details`.
+measurements, plus home, staypoint, frequented-location, visit, and transition
+tables in `details`.
 
 ### Behavioral routine
 
 `compute_routine_markers` computes model-free routine markers from 10 Hz motion
-data using fixed acceleration thresholds. Its details include five-minute
-interval, state-balance, region, and diagnostic tables.
+data using fixed acceleration thresholds. Its `details` include `intervals`,
+`regions`, `location_diagnostics`, `motion_diagnostics`, and `state_balance`
+tables. The state-balance table includes participant rows and pooled `ALL` rows.
 
 ### Activity
 
@@ -38,9 +42,14 @@ summarize the daily values.
 
 ### Audio
 
-`compute_audio_markers` derives acoustic, transcript, and optional behavior and
-health markers from a participant's audio recordings. See the audio-specific
-input, usage, language configuration, and result guidance below.
+`compute_audio_markers` computes acoustic markers and transcripts from a
+participant's audio recordings.
+
+### Text
+
+`compute_text_markers` computes language and semantic markers from transcript
+text. Sentence embeddings are used internally for semantic features; embedding
+tables are not returned.
 
 ## Preparing participant data
 
@@ -139,6 +148,28 @@ recording = AudioRecording("journal.wav", samples=audio, sample_rate_hz=16000)
 participant = ParticipantData(participant_id="P001", audio=[recording])
 ```
 
+Transcripts are attached separately to `ParticipantData.text` as
+`TextRecording` instances. `read_transcript_directory` loads UTF-8 `.txt`
+transcripts, including files in nested directories:
+
+```python
+from digital_markers import ParticipantData, read_transcript_directory
+
+transcripts = read_transcript_directory("transcripts")
+participant = ParticipantData(participant_id="P001", text=transcripts)
+```
+
+In-memory transcript text is also supported:
+
+```python
+from digital_markers import ParticipantData, TextRecording
+
+participant = ParticipantData(
+    participant_id="P001",
+    text=[TextRecording(filename="P001_2026-01-01.txt", text="Transcript text.")],
+)
+```
+
 ### Timestamp and local-time guidance
 
 Use the participant's IANA timezone (for example, `America/Los_Angeles`) as
@@ -201,7 +232,7 @@ from digital_markers.gait import compute_gait_markers
 from digital_markers.location import compute_location_markers
 from digital_markers.routine import compute_routine_markers
 from digital_markers.activity import compute_activity_markers
-from digital_markers import compute_audio_markers
+from digital_markers import compute_audio_markers, compute_text_markers
 
 exertion = compute_exertion_markers(participant)
 gait = compute_gait_markers(participant)
@@ -209,6 +240,7 @@ location_result = compute_location_markers(participant)
 routine = compute_routine_markers(participant)
 activity = compute_activity_markers(participant)
 audio_result = compute_audio_markers(participant)
+text_result = compute_text_markers(participant)
 ```
 
 Exertion requires `motion`; `heart_rate` is optional and can be omitted from
@@ -219,13 +251,14 @@ require it. Activity requires the separate `activity` stream with `timestamp`
 and `activity` columns; it does not require motion, acceleration, or other
 sensor measurements. Its sampling assumption is 10 Hz. Location and routine
 currently take no marker-specific keyword arguments; routine configuration
-uses fixed thresholds.
+uses fixed thresholds. Audio requires `audio`; text requires `text`.
 
 ### Optional audio arguments
 
 Install the optional audio dependencies with `pip install digital-markers[audio]`.
 `compute_audio_markers` uses Whisper's automatic language detection and device
-selection by default. Audio computation does not write files as a side effect.
+selection by default. It returns participant-level acoustic markers and
+per-recording transcripts; it does not write files as a side effect.
 
 | Argument | Default | Purpose |
 |---|---:|---|
@@ -233,66 +266,21 @@ selection by default. Audio computation does not write files as a side effect.
 | `model` | `"large-v3"` | Faster-Whisper model name. |
 | `device` | `"auto"` | Inference device: `"auto"`, `"cpu"`, or `"cuda"`. |
 | `beam_size` | `5` | Whisper beam size. |
-| `min_words` | `8` | Minimum transcript word count for informative text markers. |
-| `include_behavior` | `False` | Include behavior marker columns. |
-| `include_health` | `False` | Include health marker columns. |
-| `text_patterns` | `None` | Language-specific regular expressions for activity, health, and specificity markers. |
-| `syntax_models` | `None` | Mapping of language codes to spaCy model names for syntax markers. |
 
-English activity, specificity, and health patterns are built in. To add or
-customize pattern-based markers for another language, pass `text_patterns`
-keyed by the detected Whisper language code. Pattern matching is
-case-insensitive; provide regular expressions for the categories that should
-be measured. `activities` accepts `food`, `housework`, `maintenance`,
-`errands`, `appointments`, `outings`, `social`, `physical`, and `cognitive`.
-`health` accepts `difficulty`, `memory`, `physical_limit`, `assistance`, and
-`compensation`. `temporal` and `detail` patterns are used for specificity.
-Unspecified categories remain missing (`NaN`), rather than being inferred.
-For example:
+### Optional text arguments
 
-```python
-patterns = {
-    "es": {
-        "activities": {
-            "food": r"\bcocinar\b",
-            "housework": r"\blimpiar\b",
-            "maintenance": r"\breparar\b",
-            "errands": r"\bcompras\b",
-            "appointments": r"\bcita médica\b",
-            "outings": r"\bpaseo\b",
-            "social": r"\bfamilia\b",
-            "physical": r"\bcaminar\b",
-            "cognitive": r"\bleer\b",
-        },
-        "health": {
-            "difficulty": r"\bno pude\b",
-            "memory": r"\bolvidé\b",
-            "physical_limit": r"\bcansado\b",
-            "assistance": r"\bnecesité ayuda\b",
-            "compensation": r"\brecordatorio\b",
-        },
-        "temporal": r"\bayer\b",
-        "detail": r"\bparque\b",
-    }
-}
-audio_result = compute_audio_markers(
-    participant,
-    include_behavior=True,
-    include_health=True,
-    text_patterns=patterns,
-)
-```
+Install text dependencies with `pip install digital-markers[text]`. English is
+the default text language; Spanish is also supported. The corresponding spaCy
+model (`en_core_web_sm` or `es_core_news_sm`) must be installed. `wordfreq` and
+TextBlob are optional: without them, lexical-sophistication or English
+sentiment values remain missing.
 
-Additional syntax languages can be configured with spaCy model names, for
-example `syntax_models={"es": "es_core_news_sm", "fr": "your_french_model"}`.
-Syntax models are loaded only when a transcript in that language has enough
-words for syntax analysis. English syntax uses `en_core_web_sm`; to install it,
-run `python -m spacy download en_core_web_sm`. The Spanish model is only checked
-when Spanish syntax analysis is needed. TextBlob provides English sentiment;
-multilingual sentiment and sentence embeddings are used for other languages.
-Missing optional models result in missing values for their corresponding
-features. ASR tokenization and lexical and speech-rate measures can vary by
-language, so compare those measurements within a language.
+| Argument | Default | Purpose |
+|---|---:|---|
+| `language` | `"en"` | Transcript language: `"en"` or `"es"`. |
+| `model` | multilingual MiniLM | Sentence-embedding model used for semantic markers. |
+| `batch_size` | `64` | Sentence-embedding batch size. |
+| `doc_batch` | `32` | Number of transcripts parsed per batch. |
 
 ### Optional exertion arguments
 
@@ -303,11 +291,12 @@ you customize windowing, signal filtering, and HR availability:
 |---|---:|---|
 | `time_window` | `None` | Pandas frequency string for aggregation windows; when unset, uses `window_seconds`. Keep `window_seconds` consistent when changing this frequency because it is also used in wear-time calculations. |
 | `window_seconds` | `30` | Default aggregation window in seconds and the window duration used for wear-time calculations. |
-| `hr_weight`, `motion_weight` | `0.3`, `0.7` | Weights for the HR and motion components of combined exertion. |
-| `min_hr`, `max_hr` | `35`, `220` | Plausible HR bounds used for peak-HR reporting and HR cleaning when enabled. |
+| `hr_weight`, `motion_weight` | `0.3`, `0.7` | Weights for HR and motion in the combined exertion scores. |
+| `acc_weight` | `0.95` | Acceleration share of normalized motion; the remaining share is normalized rotation. |
+| `min_hr`, `max_hr` | `35`, `220` | Valid HR bounds used for normalization and to exclude implausible readings. |
 | `motion_robust_z_max`, `hr_robust_z_max` | `6.0`, `4.0` | Robust outlier cutoffs for motion and HR when signal filtering is enabled. |
 | `min_motion_samples_per_window`, `min_hr_samples_per_window` | `5`, `1` | Minimum samples required to calculate each window's motion or HR measure. |
-| `min_hr_values_for_markers` | `21` | Minimum valid HR samples needed to report HR-derived markers. |
+| `min_hr_values_for_markers` | `20` | Minimum valid HR samples needed to estimate resting HR and report personalized-HR markers. Fixed-scale HR markers can be computed with fewer samples. |
 | `filter_signals` | `False` | Enable robust outlier filtering for motion and HR values. |
 | `use_short_smoothing` | `None` | Enable/disable rolling-median smoothing. `None` follows `filter_signals`; an explicit boolean overrides it. |
 | `motion_smooth_seconds`, `hr_smooth_seconds` | `5`, `15` | Rolling-median window widths in seconds when smoothing is enabled. |
@@ -377,17 +366,20 @@ table: its five-minute records and summaries are in `details`. Use
 rate.
 
 The tables are marker-specific. Exertion daily rows include motion-only and
-HR-plus-motion exertion, peak HR, HR/motion relationships, and wear time;
-participant summaries report statistics across daily measurements. Gait daily
+personalized and fixed-scale HR-plus-motion exertion, resting HR, peak HR,
+exertion hours, HR/motion relationships, and wear time; participant summaries
+report statistics across daily measurements. Gait daily
 rows include step and bout counts, walking duration, cadence, step-interval and
 signal measures; participant summaries include means, standard deviations,
 trends, and valid/recorded day counts. In summary column names, `mean_` denotes
 the average across days, `std_` the spread, `slope_` the linear trend over time,
 and `ac1_` lag-one autocorrelation when consecutive-day data is available;
 exact calculations vary by marker. Location returns daily and
-participant-level movement summaries, with `details["home_locations"]` and
-`details["staypoints"]` for home and staypoint tables. Routine includes
-`details["intervals"]`, `details["state_balance"]`, `details["regions"]`,
+participant-level movement summaries, with `details["home_locations"]`,
+`details["staypoints"]`, `details["frequented_locations"]`,
+`details["location_visits"]`, and `details["location_transitions"]`. The
+routine result includes `details["intervals"]`, `details["state_balance"]`,
+`details["regions"]`,
 `details["motion_diagnostics"]`, and `details["location_diagnostics"]`.
 Activity daily tables contain observed seconds, unknown-label fraction, state
 fractions and bout summaries, transitions, entropy, and time-of-day fractions
@@ -396,27 +388,42 @@ calendar-day slopes, and lag-one correlations across daily values.
 
 Missing values are meaningful: a value may be unavailable because the stream
 was not supplied or there were too few valid observations. In particular,
-exertion's HR-derived metrics are unavailable when fewer than
-`min_hr_values_for_markers` valid HR samples exist; motion-only results remain
-available. Location can return empty summary tables when there are too few GPS
-fixes or no recorded minutes. Check the relevant counts and detail tables
-instead of replacing missing values with zero.
+personalized-HR exertion requires at least `min_hr_values_for_markers` valid
+HR samples to estimate resting HR; fixed-scale HR exertion and motion-only
+results remain available independently. Location can return empty summary
+tables when there are too few GPS fixes or no recorded minutes. Check the
+relevant counts and detail tables instead of replacing missing values with
+zero.
 
 
 ### Audio
 
 The audio `MarkerResult.markers` table contains participant-level marker
 summaries. `details["recordings"]` contains per-recording measurements and
-transcript text. Use `write_audio_transcripts` to save those transcripts; by
-default it writes `<original-stem>-transcript.txt`, and `suffix=""` writes
-`<original-stem>.txt` instead:
+transcript text. Use `write_audio_transcripts` to save transcripts with a
+participant ID prefix and collision-resistant file names. An explicit `suffix`
+uses the original-stem naming convention:
 
 ```python
-from digital_markers import write_audio_transcripts
+from digital_markers import (
+    ParticipantData,
+    compute_text_markers,
+    read_transcript_directory,
+    write_audio_transcripts,
+)
 
-write_audio_transcripts(audio_result, "transcripts", suffix="")
+write_audio_transcripts(audio_result, "transcripts")
+text_result = compute_text_markers(
+    ParticipantData(
+        participant_id=participant.participant_id,
+        text=read_transcript_directory("transcripts"),
+    )
+)
 ```
 
+`compute_text_markers` returns participant-level text markers and a
+per-recording table in `details["recordings"]`. It does not return the
+participant text-embedding table.
 
 ## Installation
 
@@ -428,6 +435,12 @@ For audio markers:
 
 ```bash
 python -m pip install "digital-markers[audio]"
+```
+
+For transcript text markers:
+
+```bash
+python -m pip install "digital-markers[text]"
 ```
 
 For development:
